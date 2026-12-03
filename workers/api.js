@@ -8002,6 +8002,14 @@ const SOCIAL_LINK_PLATFORMS = [
       ? `https://steamcommunity.com/profiles/${handle}`
       : `https://steamcommunity.com/id/${handle}`,
   },
+  {
+    key: "spotify", label: "Spotify", icon: "fa-spotify", hosts: ["open.spotify.com"],
+    request: (handle, link) => ({
+      path: "/spotify/user",
+      params: { url: link || `https://open.spotify.com/user/${handle}`, playlist_limit: "0", include_followers: "false" },
+    }),
+    build: handle => `https://open.spotify.com/user/${handle}`,
+  },
 ];
 
 // Game accounts live in the same link list as socials, but they carry a rank instead of
@@ -8066,7 +8074,7 @@ const SOCIAL_LINK_CONTENT_PATHS = new Set([
 ]);
 
 // Platforms that put the account behind a fixed prefix rather than the first segment.
-const SOCIAL_LINK_PROFILE_PREFIXES = { linkedin: "in", youtube: ["channel", "c", "user"], steam: ["id", "profiles"] };
+const SOCIAL_LINK_PROFILE_PREFIXES = { linkedin: "in", youtube: ["channel", "c", "user"], steam: ["id", "profiles"], spotify: "user" };
 
 function socialLinkPlatform(value) {
   let parsed;
@@ -8111,9 +8119,10 @@ function extractScrapinProfile(payload) {
     "avatar_icon", "avatarLarger", "avatar_larger", "avatarLarge", "avatar_url", "avatarUrl",
     "profilePicUrl", "profile_pic_url", "profilePicUrlHd", "profilePic",
     "profilePictureUrl", "profilePicture", "avatarThumb", "avatar_thumb", "avatar_url_list",
-    "avatarUrls", "avatar_urls", "profileImage", "profile_image", "picture", "img",
+    "avatarUrls", "avatar_urls", "profileImage", "profile_image", "image_url", "imageUrl", "picture", "img",
   ]);
-  const followers = findScrapinValue(payload, ["followersCount", "followers_count", "followers", "subscriberCount", "followerCount"]);
+  const followers = findScrapinValue(payload, ["followersCount", "followers_count", "followers", "subscriberCount", "followerCount"])
+    || (payload && payload.followers && typeof payload.followers === "object" && Number.isFinite(Number(payload.followers.total)) ? String(payload.followers.total) : "");
   const accountId = findScrapinValue(payload, ["account_id", "user_id", "userid", "userId", "channel_id", "channelId", "secUid", "open_id", "id"]);
   return {
     ...(name ? { name } : {}),
@@ -8161,7 +8170,7 @@ function findScrapinAvatar(value, depth = 0) {
   }
   if (typeof value !== "object") return "";
   for (const [key, child] of Object.entries(value)) {
-    if (/avatar|profile.?pic|profile.?photo|profile.?image|picture/i.test(key)) {
+    if (/avatar|profile.?pic|profile.?photo|profile.?image|picture|^images?$/i.test(key)) {
       const found = findScrapinAvatarUrl(child, depth + 1);
       if (found) return found;
     }
@@ -8237,7 +8246,7 @@ async function resolveSocialLink(env, link, { force = false } = {}) {
     const profile = {};
     if (apiKey && detected.handle) {
       const request = detected.platform.request(detected.handle, url);
-      const payload = await scrapinRequest(env, request.path, request.params);
+      const payload = await scrapinRequest(env, request.path, request.params, { timeoutMs: 10000 });
       if (payload) Object.assign(profile, extractScrapinProfile(payload));
     }
     if (!profile.name && !profile.avatar) {
@@ -27834,15 +27843,22 @@ export default {
         }
         const platform = SOCIAL_LINK_PLATFORMS.find(entry => entry.key === platformKey);
         if (!platform) return json({ success: false, error: "Pick a platform first." }, 400);
-        if (!/^[a-z0-9._-]{2,60}$/i.test(username)) return json({ success: false, error: "That username does not look right." }, 400);
-        const candidate = { label: platform.label, url: platform.build(username), platform: platform.key, handle: username.toLowerCase() };
+        let cleanUsername = username;
+        if (/^https?:\/\//i.test(cleanUsername) || cleanUsername.includes("/")) {
+          const parsedInput = socialLinkPlatform(/^https?:\/\//i.test(cleanUsername) ? cleanUsername : `https://${cleanUsername}`);
+          if (parsedInput && parsedInput.platform.key === platform.key && parsedInput.handle) {
+            cleanUsername = parsedInput.handle;
+          }
+        }
+        if (!/^[a-z0-9._-]{2,60}$/i.test(cleanUsername)) return json({ success: false, error: "That username does not look right." }, 400);
+        const candidate = { label: platform.label, url: platform.build(cleanUsername), platform: platform.key, handle: cleanUsername.toLowerCase() };
         const resolved = await resolveSocialLink(env, candidate).catch(() => null) || {};
         return json({
           success: true,
           label: platform.label,
           url: resolved.url || candidate.url,
           platform: platform.key,
-          handle: String(resolved.handle || username).toLowerCase(),
+          handle: String(resolved.handle || cleanUsername).toLowerCase(),
           name: resolved.name || "",
           avatar: resolved.avatar || "",
           followers: resolved.followers || "",
