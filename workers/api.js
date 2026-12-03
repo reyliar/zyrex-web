@@ -598,6 +598,7 @@ const CATEGORY_INFO = {
   "after-effects": { label: "After Effects", emoji: "🎬" },
   "premiere-pro": { label: "Premiere Pro", emoji: "🎞️" },
   "photoshop": { label: "Photoshop", emoji: "🖼️" },
+  "alight-motion": { label: "Alight Motion", emoji: "🌀" },
   "video-star": { label: "Video Star", emoji: "⭐" },
   "topaz-labs": { label: "Topaz Labs", emoji: "💎" },
   "software": { label: "Software", emoji: "💻" },
@@ -1079,12 +1080,50 @@ const ARCHIVE_CACHE_PREFIX = "downloads/archives/";
 // The worker holds the stream in memory while copying it, so very large packs stay uncached.
 const ARCHIVE_CACHE_MAX_BYTES = 96 * 1024 * 1024;
 
-async function archiveCacheKey(productId, r2Prefix, selectedNames) {
+// Every object's name, size and upload time identifies the folder's contents. A replaced
+// file would otherwise keep the old ZIP cache key and the cached archive would keep
+// shipping the previous copy.
+function archiveFingerprint(objects) {
+  return (objects || [])
+    .map(object => {
+      const uploaded = object.uploaded instanceof Date ? object.uploaded.toISOString() : String(object.uploaded || "");
+      return `${object.key}|${Number(object.size) || 0}|${uploaded}`;
+    })
+    .sort()
+    .join("\n");
+}
+
+async function archiveCacheKey(productId, r2Prefix, selectedNames, fingerprint = "") {
   const names = (Array.isArray(selectedNames) ? selectedNames : []).slice().sort();
-  const material = JSON.stringify({ product: String(productId || ""), prefix: String(r2Prefix || ""), names });
+  const material = JSON.stringify({ product: String(productId || ""), prefix: String(r2Prefix || ""), names, contents: String(fingerprint || "") });
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(material));
   const hash = Array.from(new Uint8Array(digest).slice(0, 16), byte => byte.toString(16).padStart(2, "0")).join("");
-  return `${ARCHIVE_CACHE_PREFIX}${hash}.zip`;
+  // The product id is part of the path so a leak's archives can be dropped on their own.
+  const owner = String(productId || "").replace(/[^A-Za-z0-9_-]/g, "") || "shared";
+  return `${ARCHIVE_CACHE_PREFIX}${owner}/${hash}.zip`;
+}
+
+async function clearArchiveCache(env, productId = "") {
+  const bucket = env?.STORAGE;
+  if (!bucket) return 0;
+  const owner = String(productId || "").replace(/[^A-Za-z0-9_-]/g, "");
+  const prefix = owner ? `${ARCHIVE_CACHE_PREFIX}${owner}/` : ARCHIVE_CACHE_PREFIX;
+  let deleted = 0;
+  let cursor;
+  do {
+    let listing;
+    try {
+      listing = await bucket.list({ prefix, limit: 500, cursor });
+    } catch (_) {
+      break;
+    }
+    for (const object of listing.objects || []) {
+      await bucket.delete(object.key).catch(() => null);
+      deleted += 1;
+    }
+    cursor = listing.cursor;
+  } while (cursor);
+  return deleted;
 }
 
 async function readCachedArchive(env, key) {
@@ -1134,7 +1173,7 @@ async function warmArchiveCache(env, ctx, options) {
       }
       if (!objects.length) return false;
       const names = objects.map(object => relativeR2Name(object.key, r2Prefix)).filter(Boolean);
-      const key = await archiveCacheKey(productId, r2Prefix, names);
+      const key = await archiveCacheKey(productId, r2Prefix, names, archiveFingerprint(objects));
       if (await readCachedArchive(env, key)) return true;
       const built = await requestStorageZip({
         discordId: String((options && options.discordId) || "warm"),
@@ -2489,1197 +2528,12 @@ function normalizeR2Prefix(value) {
   if (prefix && !prefix.endsWith("/")) prefix += "/";
   return prefix;
 }
-
-function installerSecretMatches(provided, expected) {
-  const a = String(provided || "");
-  const b = String(expected || "");
-  if (!a || !b || a.length !== b.length) return false;
-  let mismatch = 0;
-  for (let i = 0; i < a.length; i++) mismatch |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return mismatch === 0;
+function preserveR2Prefix(value) {
+  let prefix = String(value || "").replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!prefix || !prefix.replace(/\s+/g, "")) return "";
+  if (!prefix.endsWith("/")) prefix += "/";
+  return prefix;
 }
-
-async function deriveInstallerPayloadKey(productId, releaseId, env) {
-  const secret = String(env.SESSION_SECRET || "").trim();
-  if (!secret) throw new Error("Session signing is not configured");
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const signed = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`zyrex-installer-v1:${productId}:${releaseId}`));
-  return base64UrlEncode(new Uint8Array(signed));
-}
-
-function installerDevicePath(deviceCode) {
-  return `installer-auth/${deviceCode}.json`;
-}
-
-// The installer carries its own copy of the pack, so the Worker has to enforce the
-// same pair of gates the site enforces before it hands anything over: the verified
-// Discord role *and* an active download pass. The payload key is the only thing that
-// can open the encrypted .ffx bundle, so refusing it here means a member without both
-// cannot read a single preset even with the .exe or .dmg already in hand.
-const INSTALLER_ACCESS_ALLOW_TTL_MS = 20000;
-const installerAccessMemo = new Map();
-
-async function computeInstallerAccess(env, userId) {
-  if (await isRevoked(env, userId) === true) {
-    return { allowed: false, verified: false, pass: false, code: "ACCESS_REVOKED", error: ACCESS_REVOKED_MESSAGE };
-  }
-  const verified = await checkVerifiedRole(userId, env);
-  if (verified === null) {
-    // Failing closed keeps an outage from turning into an open door; retrying works.
-    return { allowed: false, verified: null, pass: null, code: "ROLE_CHECK_UNAVAILABLE", error: "We could not read your Discord roles right now. Please retry in a moment." };
-  }
-  if (!verified) {
-    return { allowed: false, verified: false, pass: null, code: "NOT_VERIFIED", error: "You need the Verified role in the Zyrex Discord server to install presets." };
-  }
-  // The ad-free role is a permanent pass, exactly like the site's download flow.
-  const pass = (await checkAdFreeRole(userId, env)) || await hasActiveDownloadAccess(env, userId);
-  if (!pass) {
-    return { allowed: false, verified: true, pass: false, code: "ACCESS_REQUIRED", error: `Your account is verified but has no active download pass. Unlock ${RESOURCE_ACCESS_LABEL.toLowerCase()} access with one free offer on the Access page.` };
-  }
-  return { allowed: true, verified: true, pass: true, code: "OK", error: "" };
-}
-
-// A pack can be a hundred presets, and each traced file asks for the same verdict, so an
-// allowed answer is reused for a few seconds. Denials are never cached: a member who has
-// just unlocked access must not be held back by a stale refusal.
-async function installerAccess(env, userId, { reuse = true } = {}) {
-  const id = String(userId || "").trim();
-  if (!id) return { allowed: false, verified: false, pass: false, code: "NOT_AUTHORIZED", error: "Sign in with Discord to access these presets." };
-  if (reuse) {
-    const memo = installerAccessMemo.get(id);
-    if (memo && Date.now() < memo.expires) {
-      if (await isRevoked(env, id) !== true) return memo.verdict;
-      installerAccessMemo.delete(id);
-    }
-  }
-  const verdict = await computeInstallerAccess(env, id);
-  if (verdict.allowed) {
-    if (installerAccessMemo.size > 4096) installerAccessMemo.clear();
-    installerAccessMemo.set(id, { verdict, expires: Date.now() + INSTALLER_ACCESS_ALLOW_TTL_MS });
-  } else {
-    installerAccessMemo.delete(id);
-  }
-  return verdict;
-}
-
-function installerAccessDenied(verdict) {
-  const status = verdict.code === "NOT_AUTHORIZED" ? 401 : verdict.code === "ROLE_CHECK_UNAVAILABLE" ? 503 : 403;
-  return json({
-    success: false,
-    code: verdict.code,
-    error: verdict.error,
-    verified: verdict.verified,
-    pass: verdict.pass,
-    unlock_url: "/access",
-  }, status, { "Cache-Control": "no-store" });
-}
-
-async function readInstallerDevice(env, deviceCode) {
-  const object = await env.STORAGE.get(installerDevicePath(deviceCode));
-  if (!object) return null;
-  try { return await object.json(); } catch (_) { return null; }
-}
-
-async function cleanupInstallerAuthRecords(env) {
-  let cursor;
-  let removed = 0;
-  for (let page = 0; page < 3; page++) {
-    const listed = await env.STORAGE.list({ prefix: "installer-auth/", limit: 500, cursor });
-    for (const item of listed.objects || []) {
-      try {
-        const object = await env.STORAGE.get(item.key);
-        const state = object ? await object.json() : null;
-        if (!state || Date.now() - Number(state.createdAt || 0) > 10 * 60 * 1000) {
-          await env.STORAGE.delete(item.key);
-          removed++;
-        }
-      } catch (_) {}
-    }
-    if (!listed.truncated || !listed.cursor) break;
-    cursor = listed.cursor;
-  }
-  return removed;
-}
-
-async function handleInstallerAuthStart(request, env, url) {
-  let body;
-  try { body = await request.json(); } catch (_) { return json({ success: false, error: "Invalid request" }, 400); }
-  const deviceCode = String(body?.device_code || "").trim();
-  const productId = String(body?.product_id || "").trim();
-  if (!/^[A-Za-z0-9_-]{40,80}$/.test(deviceCode) || !/^[A-Za-z0-9_-]{1,100}$/.test(productId)) {
-    return json({ success: false, error: "Invalid device authorization request" }, 400);
-  }
-  const product = await dbGetProduct(env, productId).catch(() => null);
-  if (!product || String(product.type || "preset").toLowerCase() !== "preset") return json({ success: false, error: "Preset not found" }, 404);
-  const releaseId = String(body?.release_id || "").trim();
-  if (!/^[A-Za-z0-9_-]{1,100}$/.test(releaseId)) return json({ success: false, error: "Invalid installer release" }, 400);
-  await env.STORAGE.put(installerDevicePath(deviceCode), JSON.stringify({ productId, releaseId, createdAt: Date.now(), status: "pending" }), { httpMetadata: { contentType: "application/json" } });
-  const callback = `/api/installer/auth/complete?device_code=${encodeURIComponent(deviceCode)}`;
-  const login = new URL("/api/login", url.origin);
-  login.searchParams.set("redirect", callback);
-  return json({ success: true, authorization_url: login.toString(), expires_in: 600 }, 200, { "Cache-Control": "no-store" });
-}
-
-async function handleInstallerAuthComplete(request, env, url) {
-  const deviceCode = String(url.searchParams.get("device_code") || "").trim();
-  if (!/^[A-Za-z0-9_-]{40,80}$/.test(deviceCode)) return new Response("Invalid installer sign-in request.", { status: 400 });
-  const session = parseSession(request.headers.get("Cookie"), request);
-  if (!session?.userId) return redirect(`/api/login?redirect=${encodeURIComponent(url.pathname + url.search)}`);
-  const device = await readInstallerDevice(env, deviceCode);
-  if (!device || Date.now() - Number(device.createdAt || 0) > 10 * 60 * 1000) return new Response("This installer sign-in request expired. Return to the app and try again.", { status: 410, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
-  if (device.status === "authorized") return new Response("You are signed in. Return to the Zyrex Effects Installer.", { status: 200, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
-  const grant = { userId: String(session.userId), username: String(session.username || ""), installerProductId: device.productId, installerReleaseId: device.releaseId };
-  const cookie = await setCookie(grant, 3600, env);
-  const accessToken = cookie.slice("zyrex_session=".length).split(";")[0];
-  await env.STORAGE.put(installerDevicePath(deviceCode), JSON.stringify({ ...device, status: "authorized", accessToken, userId: grant.userId, username: grant.username, authorizedAt: Date.now() }), { httpMetadata: { contentType: "application/json" } });
-  return new Response("<html><meta charset=utf-8><title>Zyrex installer sign-in</title><body style='font:16px system-ui;background:#100b0e;color:white;padding:48px'><h1>Signed in</h1><p>Return to the Zyrex Effects Installer to continue.</p></body></html>", { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
-}
-
-async function handleInstallerAuthPoll(url, env) {
-  const deviceCode = String(url.searchParams.get("device_code") || "").trim();
-  if (!/^[A-Za-z0-9_-]{40,80}$/.test(deviceCode)) return json({ success: false, error: "Invalid device code" }, 400);
-  const device = await readInstallerDevice(env, deviceCode);
-  if (!device) return json({ success: false, error: "Sign-in request expired" }, 410, { "Cache-Control": "no-store" });
-  if (Date.now() - Number(device.createdAt || 0) > 10 * 60 * 1000) {
-    await env.STORAGE.delete(installerDevicePath(deviceCode));
-    return json({ success: false, error: "Sign-in request expired" }, 410, { "Cache-Control": "no-store" });
-  }
-  if (device.status !== "authorized" || !device.accessToken) return json({ success: true, pending: true }, 202, { "Cache-Control": "no-store" });
-  // The verdict travels with the sign-in response so the app can explain the
-  // requirement before it tries to unlock anything.
-  const access = await installerAccess(env, device.userId, { reuse: false });
-  return json({ success: true, pending: false, access_token: device.accessToken, user: { id: device.userId, username: device.username }, access: { ...access, unlock_url: "/access" } }, 200, { "Cache-Control": "no-store" });
-}
-
-async function installerGrantFromRequest(request, env, productId, releaseId) {
-  const authorization = String(request.headers.get("Authorization") || "");
-  const token = authorization.replace(/^Bearer\s+/i, "").trim();
-  if (!token || token === String(env.FFX_RELEASE_SOURCE_TOKEN || "").trim()) return null;
-  const grant = await decodeSessionCookie(token, env);
-  if (!grant || String(grant.installerProductId || "") !== productId || String(grant.installerReleaseId || "") !== releaseId) return null;
-  return grant;
-}
-
-async function handleInstallerKey(request, url, env) {
-  const upgrade = installerUpgradeGate(request, env);
-  if (upgrade) return upgrade;
-  const productId = String(url.searchParams.get("id") || "").trim();
-  const releaseId = String(url.searchParams.get("release_id") || "").trim();
-  if (!/^[A-Za-z0-9_-]{1,100}$/.test(productId) || !/^[A-Za-z0-9_-]{1,100}$/.test(releaseId)) return json({ success: false, error: "Invalid installer request" }, 400);
-  const grant = await installerGrantFromRequest(request, env, productId, releaseId);
-  if (!grant) return json({ success: false, error: "Sign in with Discord to access these presets", code: "NOT_AUTHORIZED" }, 401, { "Cache-Control": "no-store" });
-  const access = await installerAccess(env, grant.userId);
-  if (!access.allowed) return installerAccessDenied(access);
-  const key = await deriveInstallerPayloadKey(productId, releaseId, env);
-  return json({ success: true, key }, 200, { "Cache-Control": "no-store" });
-}
-
-// Lets the app re-check a member who has just unlocked access without making them
-// sign in again.
-async function handleInstallerAccess(request, url, env) {
-  const upgrade = installerUpgradeGate(request, env);
-  if (upgrade) return upgrade;
-  const productId = String(url.searchParams.get("id") || "").trim();
-  const releaseId = String(url.searchParams.get("release_id") || "").trim();
-  if (!/^[A-Za-z0-9_-]{1,100}$/.test(productId) || !/^[A-Za-z0-9_-]{1,100}$/.test(releaseId)) return json({ success: false, error: "Invalid installer request" }, 400, { "Cache-Control": "no-store" });
-  const grant = await installerGrantFromRequest(request, env, productId, releaseId);
-  if (!grant) return json({ success: false, error: "Sign in with Discord to access these presets", code: "NOT_AUTHORIZED" }, 401, { "Cache-Control": "no-store" });
-  const access = await installerAccess(env, grant.userId, { reuse: false });
-  return json({ success: true, user: { id: grant.userId, username: grant.username }, access: { ...access, unlock_url: "/access" } }, 200, { "Cache-Control": "no-store" });
-}
-
-async function handleInstallerTrace(request, url, env) {
-  const upgrade = installerUpgradeGate(request, env);
-  if (upgrade) return upgrade;
-  const productId = String(url.searchParams.get("id") || "").trim();
-  const releaseId = String(url.searchParams.get("release_id") || "").trim();
-  const fileName = String(url.searchParams.get("name") || "preset.ffx").replace(/\\/g, "/");
-  if (!/^[A-Za-z0-9_-]{1,100}$/.test(productId) || !/^[A-Za-z0-9_-]{1,100}$/.test(releaseId) || !fileName.toLowerCase().endsWith(".ffx") || fileName.split("/").some(part => !part || part === "." || part === "..")) return json({ success: false, error: "Invalid preset trace request" }, 400, { "Cache-Control": "no-store" });
-  const grant = await installerGrantFromRequest(request, env, productId, releaseId);
-  if (!grant) return json({ success: false, error: "Sign in with Discord to access these presets", code: "NOT_AUTHORIZED" }, 401, { "Cache-Control": "no-store" });
-  const access = await installerAccess(env, grant.userId);
-  if (!access.allowed) return installerAccessDenied(access);
-  const length = Number(request.headers.get("Content-Length") || 0);
-  if (length > TRACE_MAX_FILE_BYTES) return json({ success: false, error: "Preset exceeds the safe tracing size limit" }, 413, { "Cache-Control": "no-store" });
-  const original = new Uint8Array(await request.arrayBuffer());
-  if (original.length > TRACE_MAX_FILE_BYTES) return json({ success: false, error: "Preset exceeds the safe tracing size limit" }, 413, { "Cache-Control": "no-store" });
-  const downloadedAt = new Date().toISOString();
-  const marked = traceDownloadBytes(original, fileName, grant.userId, grant.username, downloadedAt);
-  // A preset whose metadata packet cannot hold a trace is still delivered; failing the whole
-  // pack over it would leave the member with nothing installed.
-  const body = marked || original;
-  return new Response(body, {
-    status: 200,
-    headers: {
-      "Content-Type": "application/octet-stream",
-      "Cache-Control": "no-store",
-      "X-Zyrex-Downloaded-At": downloadedAt,
-      "X-Zyrex-Trace": marked ? "stamped" : "skipped",
-      "X-Content-Type-Options": "nosniff",
-    },
-  });
-}
-
-const INSTALLER_PLATFORMS = { windows: ".exe", macos: ".dmg" };
-const INSTALLER_MAX_BYTES = 96 * 1024 * 1024;
-// The installer app is useless the moment its protocol changes, because it can no longer
-// unlock the pack. The minimum is therefore bumped whenever a build ships, and the app
-// updates itself to whatever this Worker reports as the newest release.
-const INSTALLER_VERSION_FALLBACK = "1.0.3";
-
-function installerLatestVersion(env) {
-  return String(env.INSTALLER_LATEST_VERSION || "").trim() || INSTALLER_VERSION_FALLBACK;
-}
-
-function installerMinVersion(env) {
-  return String(env.INSTALLER_MIN_VERSION || "").trim() || INSTALLER_VERSION_FALLBACK;
-}
-
-function versionParts(value) {
-  const parts = String(value || "").match(/\d+/g) || [];
-  return parts.slice(0, 4).map(Number);
-}
-
-function versionGreater(left, right) {
-  const a = versionParts(left);
-  const b = versionParts(right);
-  if (!a.length) return false;
-  if (!b.length) return true;
-  const width = Math.max(a.length, b.length);
-  for (let index = 0; index < width; index += 1) {
-    const x = a[index] || 0;
-    const y = b[index] || 0;
-    if (x !== y) return x > y;
-  }
-  return false;
-}
-
-function installerClientVersion(request) {
-  return String(request.headers.get("X-Zyrex-App-Version") || "").trim();
-}
-
-// A build older than the minimum can no longer complete an install, so every endpoint that
-// drives one answers 426 instead of letting it decrypt and install a half-broken pack.
-function installerUpgradeGate(request, env) {
-  const client = installerClientVersion(request);
-  const minimum = installerMinVersion(env);
-  const latest = installerLatestVersion(env);
-  if (client && !versionGreater(minimum, client)) return null;
-  return json({
-    success: false,
-    code: "UPGRADE_REQUIRED",
-    upgrade_required: true,
-    minimum,
-    latest,
-    error: `This installer version is no longer supported. Open the leak page and download the ${latest} build, then run it again.`,
-  }, 426, { "Cache-Control": "no-store" });
-}
-
-// The app version is written into the installer object when CI publishes it, which is the
-// only way to know whether this leak already carries the newest build.
-async function installerObjectVersion(bucket, prefix, platform) {
-  const object = await installerObjectFor(bucket, prefix, platform).catch(() => null);
-  if (!object) return "";
-  try {
-    const head = await bucket.head(object.key);
-    return String(head?.customMetadata?.app_version || "");
-  } catch (_) {
-    return "";
-  }
-}
-
-function installerPlatformExtension(platform) {
-  return INSTALLER_PLATFORMS[String(platform || "").trim().toLowerCase()] || "";
-}
-
-function installerStoragePrefix(productId, platform) {
-  return `installers/${productId}/${String(platform || "").trim().toLowerCase()}/`;
-}
-
-function safeInstallerLabel(value, fallback) {
-  const cleaned = String(value || "")
-    .replace(/[\u200b-\u200f\u2060\ufeff]/g, "")
-    .replace(/[<>:"/\\|?*\u0000-\u001f\u007f-\u009f]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/^\.+|\.+$/g, "")
-    .trim()
-    .slice(0, 96);
-  return cleaned || fallback;
-}
-
-async function installerObjectFor(bucket, prefix, platform) {
-  const extension = installerPlatformExtension(platform);
-  if (!extension || !prefix) return null;
-  const listing = await bucket.list({ prefix, limit: 1000 });
-  const object = (listing.objects || []).find(item => item.key.toLowerCase().endsWith(extension));
-  if (!object) return null;
-  return { ...object, extension, filename: object.key.slice(object.key.lastIndexOf("/") + 1) };
-}
-
-// GitHub Actions uploads the finished .exe/.dmg next to the leak's own files with the
-// shared build token, so the existing ZIP packer ships it together with the Zyrex
-// watermark files and no R2 credentials ever leave Cloudflare.
-async function handleInstallerPublish(request, url, env) {
-  if (request.method !== "POST") return json({ success: false, error: "Method not allowed" }, 405, { "Cache-Control": "no-store" });
-  const expected = String(env.FFX_RELEASE_SOURCE_TOKEN || "").trim();
-  const provided = String(request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
-  if (!expected || !installerSecretMatches(provided, expected)) return json({ success: false, error: "Unauthorized" }, 401, { "Cache-Control": "no-store" });
-  const productId = String(url.searchParams.get("id") || "").trim();
-  const platform = String(url.searchParams.get("platform") || "").trim().toLowerCase();
-  const releaseId = String(url.searchParams.get("release_id") || "").trim();
-  const extension = installerPlatformExtension(platform);
-  if (!/^[A-Za-z0-9_-]{1,100}$/.test(productId) || !extension || !/^[A-Za-z0-9_-]{1,100}$/.test(releaseId)) {
-    return json({ success: false, error: "Invalid installer upload" }, 400, { "Cache-Control": "no-store" });
-  }
-  const declared = Number(request.headers.get("Content-Length") || 0);
-  if (!declared || declared > INSTALLER_MAX_BYTES) {
-    return json({ success: false, error: "Installer size is not supported" }, 413, { "Cache-Control": "no-store" });
-  }
-  const product = await dbGetProduct(env, productId).catch(() => null);
-  if (!product || String(product.type || "preset").toLowerCase() !== "preset") {
-    return json({ success: false, error: "Preset not found" }, 404, { "Cache-Control": "no-store" });
-  }
-  const bucket = env.STORAGE_PROD || env.STORAGE;
-  const prefix = normalizeR2Prefix(product.file_path);
-  if (!bucket || !prefix) return json({ success: false, error: "Production storage is unavailable" }, 503, { "Cache-Control": "no-store" });
-  const requested = String(url.searchParams.get("name") || request.headers.get("X-Zyrex-Filename") || "").replace(/\.(exe|dmg)$/i, "");
-  const filename = safeInstallerLabel(requested, safeInstallerLabel(product.name, productId)) + extension;
-  const key = prefix + filename;
-  const uploadedAt = new Date().toISOString();
-  await bucket.put(key, request.body, {
-    httpMetadata: { contentType: "application/octet-stream" },
-    // The app version travels with the object so the update check can tell whether this
-    // leak already carries the newest build instead of offering the same file again.
-    customMetadata: {
-      product_id: productId,
-      platform,
-      release_id: releaseId,
-      uploaded_at: uploadedAt,
-      app_version: String(request.headers.get("X-Zyrex-App-Version") || "").replace(/^v/i, "").slice(0, 16),
-    },
-  });
-  // Only one build per platform may live beside the leak's files.
-  const listing = await bucket.list({ prefix, limit: 1000 });
-  for (const object of listing.objects || []) {
-    const lower = object.key.toLowerCase();
-    if (object.key !== key && lower.endsWith(extension) && !isWatermarkName(object.key)) {
-      await bucket.delete(object.key).catch(() => {});
-    }
-  }
-  // Older releases stored installers under a shared prefix; drop those copies.
-  const legacyPrefix = installerStoragePrefix(productId, platform);
-  const legacy = await bucket.list({ prefix: legacyPrefix, limit: 50 });
-  for (const object of legacy.objects || []) await bucket.delete(object.key).catch(() => {});
-  // Once both platforms are published the leak folder keeps only the installers, so the
-  // preset sources never show up next to the app downloads.
-  const relocation = await relocateLeakSources(env, bucket, prefix, productId).catch(error => {
-    console.error("installer source relocation failed:", productId, error?.message || String(error));
-    return { moved: 0, waiting: [] };
-  });
-  // The second platform completes the pair, which is the moment the deferred share can go out.
-  const announced = await announcePendingLeak(env, productId).catch(error => {
-    console.error("pending leak announcement failed:", productId, error?.message || String(error));
-    return false;
-  });
-  return json({ success: true, key, filename, size: declared, release_id: releaseId, uploaded_at: uploadedAt, sources_moved: relocation.moved, sources_waiting_for: relocation.waiting, announced }, 200, { "Cache-Control": "no-store" });
-}
-
-// One-off: releases published before installers moved beside the leak files live under
-// installers/<id>/<platform>/; copy them into the leak folder and drop the legacy copy.
-async function handleInstallerMigrate(request, url, env) {
-  if (request.method !== "POST") return json({ success: false, error: "Method not allowed" }, 405, { "Cache-Control": "no-store" });
-  const expected = String(env.FFX_RELEASE_SOURCE_TOKEN || "").trim();
-  const provided = String(request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
-  if (!expected || !installerSecretMatches(provided, expected)) return json({ success: false, error: "Unauthorized" }, 401, { "Cache-Control": "no-store" });
-  const productId = String(url.searchParams.get("id") || "").trim();
-  if (!/^[A-Za-z0-9_-]{1,100}$/.test(productId)) return json({ success: false, error: "Invalid leak ID" }, 400, { "Cache-Control": "no-store" });
-  const product = await dbGetProduct(env, productId).catch(() => null);
-  const prefix = normalizeR2Prefix(product?.file_path);
-  const bucket = env.STORAGE_PROD || env.STORAGE;
-  if (!product || !bucket || !prefix) return json({ success: false, error: "Leak storage is unavailable" }, 404, { "Cache-Control": "no-store" });
-  const moved = [];
-  for (const platform of Object.keys(INSTALLER_PLATFORMS)) {
-    const extension = INSTALLER_PLATFORMS[platform];
-    const legacy = await bucket.list({ prefix: installerStoragePrefix(productId, platform), limit: 20 });
-    const copies = (legacy.objects || []).filter(object => object.key.toLowerCase().endsWith(extension));
-    if (!copies.length) continue;
-    let newest = "";
-    for (const object of copies) {
-      const filename = object.key.slice(object.key.lastIndexOf("/") + 1);
-      const stored = await bucket.get(object.key);
-      if (!stored) continue;
-      await bucket.put(prefix + filename, stored.body, {
-        httpMetadata: { contentType: "application/octet-stream" },
-        customMetadata: { product_id: productId, platform, migrated_from: object.key },
-      });
-      await bucket.delete(object.key).catch(() => {});
-      newest = filename;
-      moved.push(filename);
-    }
-    // Drop the older build of this platform that is still sitting in the leak folder.
-    if (newest) {
-      const listing = await bucket.list({ prefix, limit: 1000 });
-      for (const object of listing.objects || []) {
-        if (object.key === prefix + newest) continue;
-        if (object.key.toLowerCase().endsWith(extension) && !isWatermarkName(object.key)) {
-          await bucket.delete(object.key).catch(() => {});
-        }
-      }
-    }
-  }
-  return json({ success: true, product_id: productId, moved }, 200, { "Cache-Control": "no-store" });
-}
-
-// Production folders keep everything except the FFX source, which is relocated to the
-// _source_ffx/ backup the build endpoint already reads. mode=restore undoes an earlier
-// relocation for non-FFX files (project files, tutorials, images).
-// The leak folder ships the installer and the watermarks only, so the preset sources it was
-// built from move into the backup prefix. Both platforms must be present first, otherwise the
-// build that has not finished yet would lose its input.
-async function relocateLeakSources(env, bucket, prefix, productId) {
-  const listing = await r2List(env, prefix, true).catch(() => []);
-  const platforms = Object.keys(INSTALLER_PLATFORMS);
-  const ready = platforms.every(extension => listing.some(object => object.key.toLowerCase().endsWith(INSTALLER_PLATFORMS[extension])));
-  if (!ready) return { moved: 0, waiting: platforms.filter(extension => !listing.some(object => object.key.toLowerCase().endsWith(INSTALLER_PLATFORMS[extension]))) };
-  let moved = 0;
-  for (const object of listing) {
-    const relative = object.key.slice(prefix.length);
-    if (!relative || relative.endsWith("/") || !/\.ffx$/i.test(relative)) continue;
-    const stored = await bucket.get(object.key).catch(() => null);
-    if (!stored) continue;
-    await bucket.put(`_source_ffx/${object.key}`, stored.body, {
-      httpMetadata: { contentType: "application/octet-stream" },
-      customMetadata: { product_id: productId, relocated_at: new Date().toISOString() },
-    }).catch(() => null);
-    await bucket.delete(object.key).catch(() => {});
-    moved += 1;
-  }
-  return { moved, waiting: [] };
-}
-
-async function handleInstallerRelocateSource(request, url, env) {
-  if (request.method !== "POST") return json({ success: false, error: "Method not allowed" }, 405, { "Cache-Control": "no-store" });
-  const expected = String(env.FFX_RELEASE_SOURCE_TOKEN || "").trim();
-  const provided = String(request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
-  if (!expected || !installerSecretMatches(provided, expected)) return json({ success: false, error: "Unauthorized" }, 401, { "Cache-Control": "no-store" });
-  const productId = String(url.searchParams.get("id") || "").trim();
-  const mode = String(url.searchParams.get("mode") || "move").trim().toLowerCase();
-  if (!/^[A-Za-z0-9_-]{1,100}$/.test(productId) || (mode !== "move" && mode !== "restore")) {
-    return json({ success: false, error: "Invalid leak ID" }, 400, { "Cache-Control": "no-store" });
-  }
-  const product = await dbGetProduct(env, productId).catch(() => null);
-  const prefix = normalizeR2Prefix(product?.file_path);
-  const bucket = env.STORAGE_PROD || env.STORAGE;
-  if (!product || !bucket || !prefix) return json({ success: false, error: "Leak storage is unavailable" }, 404, { "Cache-Control": "no-store" });
-
-  const objects = await r2List(env, prefix, true);
-  const hasInstaller = objects.some(object => /\.(exe|dmg)$/i.test(object.key));
-  if (!hasInstaller) {
-    return json({ success: true, product_id: productId, skipped: "no-installer", moved: 0, restored: 0, remaining: [] }, 200, { "Cache-Control": "no-store" });
-  }
-
-  if (mode === "restore") {
-    const backupPrefix = `_source_ffx/${prefix}`;
-    const backups = await r2List(env, backupPrefix, true);
-    let restored = 0;
-    for (const object of backups) {
-      const relative = object.key.slice(backupPrefix.length);
-      if (!relative || relative.endsWith("/") || /\.ffx$/i.test(relative)) continue;
-      const existing = await bucket.head(prefix + relative).catch(() => null);
-      if (!existing) {
-        const stored = await bucket.get(object.key);
-        if (!stored) continue;
-        await bucket.put(prefix + relative, stored.body, {
-          httpMetadata: { contentType: "application/octet-stream" },
-          customMetadata: { product_id: productId, restored_at: new Date().toISOString() },
-        });
-      }
-      await bucket.delete(object.key).catch(() => {});
-      restored += 1;
-    }
-    return json({ success: true, product_id: productId, mode, restored }, 200, { "Cache-Control": "no-store" });
-  }
-
-  const moved = [];
-  const remaining = [];
-  for (const object of objects) {
-    const relative = object.key.slice(prefix.length);
-    if (!relative || relative.endsWith("/")) continue;
-    // Only the preset sources leave the leak folder; project files, tutorials and
-    // images stay where the pack has always kept them.
-    if (!/\.ffx$/i.test(relative)) {
-      remaining.push(relative);
-      continue;
-    }
-    const stored = await bucket.get(object.key);
-    if (!stored) continue;
-    await bucket.put(`_source_ffx/${object.key}`, stored.body, {
-      httpMetadata: { contentType: "application/octet-stream" },
-      customMetadata: { product_id: productId, relocated_at: new Date().toISOString() },
-    });
-    await bucket.delete(object.key).catch(() => {});
-    moved.push(relative);
-  }
-  const ffxLeft = remaining.filter(name => /\.ffx$/i.test(name));
-  return json({ success: true, product_id: productId, mode, moved: moved.length, remaining: remaining.slice(0, 40), ffx_left: ffxLeft.length }, 200, { "Cache-Control": "no-store" });
-}
-
-async function installerSessionFromRequest(request, env) {
-  const token = String(request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
-  const buildToken = String(env.FFX_RELEASE_SOURCE_TOKEN || "").trim();
-  if (!token || (buildToken && token === buildToken)) return null;
-  return decodeSessionCookie(token, env);
-}
-
-const INSTALLER_LOG_KEY = "installer-logs/index.json";
-const INSTALLER_LOG_LIMIT = 2000;
-// One account can never hold more than this many rows, so flooding the endpoint cannot
-// push other members' records out of the audit trail.
-const INSTALLER_LOG_PER_USER = 100;
-const INSTALLER_LOG_EVENTS = new Set(["start", "complete", "error", "access-denied"]);
-const installerLogCooldown = new Map();
-
-function trimInstallerLog(entries) {
-  const counts = new Map();
-  const kept = [];
-  for (const entry of entries) {
-    const id = String(entry?.discord_id || "");
-    const seen = (counts.get(id) || 0) + 1;
-    counts.set(id, seen);
-    if (seen > INSTALLER_LOG_PER_USER) continue;
-    kept.push(entry);
-    if (kept.length >= INSTALLER_LOG_LIMIT) break;
-  }
-  return kept;
-}
-
-async function handleInstallerLog(request, env) {
-  if (request.method !== "POST") return json({ success: false, error: "Method not allowed" }, 405, { "Cache-Control": "no-store" });
-  const grant = await installerSessionFromRequest(request, env);
-  if (!grant?.userId) return json({ success: false, error: "Sign in with Discord first" }, 401, { "Cache-Control": "no-store" });
-  const lastAt = installerLogCooldown.get(String(grant.userId)) || 0;
-  if (Date.now() - lastAt < 1500) return json({ success: true, throttled: true }, 200, { "Cache-Control": "no-store" });
-  installerLogCooldown.set(String(grant.userId), Date.now());
-  if (installerLogCooldown.size > 2000) installerLogCooldown.clear();
-  let body;
-  try { body = await request.json(); } catch (_) { return json({ success: false, error: "Invalid log entry" }, 400, { "Cache-Control": "no-store" }); }
-  const event = String(body?.event || "").trim().toLowerCase();
-  if (!INSTALLER_LOG_EVENTS.has(event)) return json({ success: false, error: "Invalid log event" }, 400, { "Cache-Control": "no-store" });
-  const clip = (value, max) => String(value ?? "").slice(0, max);
-  const productId = clip(body?.product_id, 100);
-  const entry = {
-    id: crypto.randomUUID(),
-    at: new Date().toISOString(),
-    discord_id: String(grant.userId),
-    username: clip(grant.username, 120),
-    event,
-    product_id: /^[A-Za-z0-9_-]{1,100}$/.test(productId) ? productId : "",
-    product_name: clip(body?.product_name, 160),
-    version: clip(body?.version, 32),
-    platform: clip(body?.platform, 24),
-    total: Math.max(0, Math.min(Number(body?.total) || 0, 100000)),
-    installed: Math.max(0, Math.min(Number(body?.installed) || 0, 100000)),
-    skipped: Math.max(0, Math.min(Number(body?.skipped) || 0, 100000)),
-    failed: Math.max(0, Math.min(Number(body?.failed) || 0, 100000)),
-    duration_ms: Math.max(0, Math.min(Number(body?.duration_ms) || 0, 86400000)),
-    error: clip(body?.error, 400),
-    ip: getClientIp(request),
-    user_agent: clip(request.headers.get("User-Agent"), 200),
-  };
-  const stored = await r2GetJSON(env, INSTALLER_LOG_KEY, null).catch(() => null);
-  const entries = Array.isArray(stored?.entries) ? stored.entries : [];
-  entries.unshift(entry);
-  const kept = trimInstallerLog(entries);
-  await r2PutJSON(env, INSTALLER_LOG_KEY, { updated_at: entry.at, entries: kept });
-  return json({ success: true, id: entry.id }, 200, { "Cache-Control": "no-store" });
-}
-
-async function handleInstallerLogs(request, url, env, hasMasterKey) {
-  if (request.method !== "GET") return json({ success: false, error: "Method not allowed" }, 405, { "Cache-Control": "no-store" });
-  if (!isAdminRequest(request, env, hasMasterKey)) return json({ success: false, error: "Founder access required" }, 403, { "Cache-Control": "no-store" });
-  const stored = await r2GetJSON(env, INSTALLER_LOG_KEY, null).catch(() => null);
-  const entries = Array.isArray(stored?.entries) ? stored.entries : [];
-  const query = String(url.searchParams.get("q") || "").trim().toLowerCase();
-  const limit = Math.max(1, Math.min(Number(url.searchParams.get("limit")) || 500, 2000));
-  const filtered = query
-    ? entries.filter(entry => [entry.discord_id, entry.username, entry.product_id, entry.product_name, entry.event, entry.platform, entry.version, entry.error, entry.ip, entry.at]
-        .some(value => String(value || "").toLowerCase().includes(query)))
-    : entries;
-  return json({
-    success: true,
-    total: entries.length,
-    matched: filtered.length,
-    updated_at: stored?.updated_at || "",
-    entries: filtered.slice(0, limit),
-  }, 200, { "Cache-Control": "no-store" });
-}
-
-// A newly published leak ships its installers a few minutes after the leak itself appears,
-// because every platform is built by CI. The status therefore says whether a build is still
-// expected, so the page can show "preparing" instead of looking broken.
-async function installerStatusPayload(env, productId, product) {
-  const bucket = env.STORAGE_PROD || env.STORAGE;
-  const prefix = normalizeR2Prefix(product?.file_path);
-  const platforms = {};
-  if (bucket && prefix) {
-    for (const platform of Object.keys(INSTALLER_PLATFORMS)) {
-      const object = await installerObjectFor(bucket, prefix, platform).catch(() => null);
-      if (!object) continue;
-      platforms[platform] = {
-        filename: object.filename,
-        size: object.size,
-        uploaded_at: object.uploaded ? new Date(object.uploaded).toISOString() : "",
-        url: `/api/installer/download?id=${encodeURIComponent(productId)}&platform=${platform}`,
-      };
-    }
-  }
-  const isPreset = String(product?.type || "preset").toLowerCase() === "preset";
-  const missing = Object.keys(INSTALLER_PLATFORMS).filter(platform => !platforms[platform]);
-  const created = Date.parse(String(product?.created_at || product?.uploaded_at || "")) || 0;
-  // An install that never appeared within a day is not "on its way" any more.
-  const waiting = isPreset && Boolean(product) && missing.length > 0 && (!created || Date.now() - created < 24 * 60 * 60 * 1000);
-  return { success: true, product_id: productId, platforms, missing, pending: waiting };
-}
-
-async function handleInstallerStatus(url, env) {
-  const productId = String(url.searchParams.get("id") || "").trim();
-  if (!/^[A-Za-z0-9_-]{1,100}$/.test(productId)) return json({ success: false, error: "Invalid leak ID" }, 400, { "Cache-Control": "no-store" });
-  const product = await dbGetProduct(env, productId).catch(() => null);
-  const payload = await installerStatusPayload(env, productId, product);
-  return json(payload, 200, { "Cache-Control": "public, max-age=60" });
-}
-
-// Which build is current, and whether this leak already carries it. Public on purpose: the
-// app has to know before it can talk to anything that needs a session.
-async function handleInstallerVersion(request, url, env) {
-  const productId = String(url.searchParams.get("id") || "").trim();
-  const platform = String(url.searchParams.get("platform") || "").trim().toLowerCase();
-  const latest = installerLatestVersion(env);
-  const minimum = installerMinVersion(env);
-  const client = installerClientVersion(request);
-  const payload = {
-    success: true,
-    latest,
-    minimum,
-    client: client || "",
-    update_required: !client || versionGreater(minimum, client),
-  };
-  if (!/^[A-Za-z0-9_-]{1,100}$/.test(productId) || !installerPlatformExtension(platform)) return json(payload, 200, { "Cache-Control": "no-store" });
-  const product = await dbGetProduct(env, productId).catch(() => null);
-  const bucket = env.STORAGE_PROD || env.STORAGE;
-  const prefix = normalizeR2Prefix(product?.file_path);
-  payload.platform = platform;
-  payload.leak_version = bucket && prefix ? await installerObjectVersion(bucket, prefix, platform) : "";
-  // An update is only offered when the leak's own build declares the newer version. A
-  // build without that metadata is treated as "not ready", because offering it would make
-  // the app download the same old installer over and over.
-  payload.update_available = versionGreater(latest, client)
-    && Boolean(payload.leak_version)
-    && !versionGreater(latest, payload.leak_version);
-  return json(payload, 200, { "Cache-Control": "no-store" });
-}
-
-// Serves the newest build of this leak's installer to the app itself, so a stale copy can
-// replace itself. Signing in with Discord is enough: a pass is only needed to decrypt.
-async function handleInstallerUpdate(request, url, env) {
-  const productId = String(url.searchParams.get("id") || "").trim();
-  const releaseId = String(url.searchParams.get("release_id") || "").trim();
-  const platform = String(url.searchParams.get("platform") || "").trim().toLowerCase();
-  if (!/^[A-Za-z0-9_-]{1,100}$/.test(productId) || !installerPlatformExtension(platform)) return json({ success: false, error: "Invalid update request" }, 400, { "Cache-Control": "no-store" });
-  const grant = await installerGrantFromRequest(request, env, productId, releaseId);
-  if (!grant) return json({ success: false, error: "Sign in with Discord to update this installer", code: "NOT_AUTHORIZED" }, 401, { "Cache-Control": "no-store" });
-  const product = await dbGetProduct(env, productId).catch(() => null);
-  const bucket = env.STORAGE_PROD || env.STORAGE;
-  const prefix = normalizeR2Prefix(product?.file_path);
-  if (!product || !bucket || !prefix) return json({ success: false, error: "This pack's installer is not available" }, 404, { "Cache-Control": "no-store" });
-  const object = await installerObjectFor(bucket, prefix, platform).catch(() => null);
-  if (!object) return json({ success: false, error: "This pack's installer is still being rebuilt. Try again in a minute." }, 404, { "Cache-Control": "no-store" });
-  const stored = await bucket.get(object.key);
-  if (!stored) return json({ success: false, error: "This pack's installer could not be read" }, 503, { "Cache-Control": "no-store" });
-  return new Response(stored.body, {
-    status: 200,
-    headers: {
-      "Content-Type": "application/octet-stream",
-      "Content-Length": String(object.size || ""),
-      "Content-Disposition": `attachment; filename="${object.filename.replace(/"/g, "")}"`,
-      "Cache-Control": "no-store",
-      "X-Zyrex-Installer-Version": String(stored.customMetadata?.app_version || ""),
-      "X-Content-Type-Options": "nosniff",
-    },
-  });
-}
-
-// Backfill for the whole catalogue: a preset leak is only ever listed with both app
-// downloads next to it, so every leak that misses one is hidden again and its build is
-// re-queued. Old leaks never post a new Discord message - they just become visible.
-async function handleInstallerReconcile(request, url, env) {
-  if (request.method !== "POST") return json({ success: false, error: "Method not allowed" }, 405, { "Cache-Control": "no-store" });
-  const expected = String(env.FFX_RELEASE_SOURCE_TOKEN || "").trim();
-  const provided = String(request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
-  if (!expected || !installerSecretMatches(provided, expected)) return json({ success: false, error: "Unauthorized" }, 401, { "Cache-Control": "no-store" });
-  const apply = String(url.searchParams.get("apply") || "") === "1";
-  const dispatchBuilds = apply && String(url.searchParams.get("dispatch") || "1") !== "0";
-  const hideUnbuildable = String(url.searchParams.get("hide_unbuildable") || "") === "1";
-  const limit = Math.max(1, Math.min(50, Number.parseInt(url.searchParams.get("limit") || "20", 10) || 20));
-  const maxDispatch = Math.max(0, Math.min(12, Number.parseInt(url.searchParams.get("max_dispatch") || "6", 10) || 6));
-  const products = (await dbGetProducts(env).catch(() => []))
-    .filter(product => product && product.id && String(product.type || "preset").toLowerCase() === "preset")
-    .sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
-  const offset = Math.max(0, Number.parseInt(url.searchParams.get("offset") || "0", 10) || 0);
-  const slice = products.slice(offset, offset + limit);
-  const pipelineReady = presetInstallerPipelineReady(env);
-  const report = {
-    success: true,
-    total: products.length,
-    offset,
-    limit,
-    next_offset: offset + slice.length < products.length ? offset + slice.length : 0,
-    apply,
-    pipeline_ready: pipelineReady,
-    dispatched: 0,
-    complete: [],
-    missing: [],
-    unbuildable: [],
-    revealed: [],
-    hidden: [],
-    failed: [],
-  };
-  for (const product of slice) {
-    const id = String(product.id);
-    const status = await installerStatusPayload(env, id, product).catch(() => null);
-    if (!status) {
-      report.failed.push({ id, error: "status unavailable" });
-      continue;
-    }
-    if (!status.missing.length) {
-      report.complete.push(id);
-      if (apply && product.installers_pending === true) {
-        // Its installers exist, so the catalogue entry was only waiting on the build.
-        await dbUpdateProduct(env, id, { installers_pending: false });
-        report.revealed.push(id);
-      }
-      continue;
-    }
-    const sourceReady = await presetInstallerSourceReady(env, product).catch(() => false);
-    if (!sourceReady && !hideUnbuildable) {
-      // Nothing to build from, so hiding it would remove the leak from the site for good.
-      report.unbuildable.push({ id, missing: status.missing });
-      continue;
-    }
-    report.missing.push({ id, missing: status.missing, source_ready: sourceReady });
-    if (!apply) continue;
-    if (!pipelineReady) {
-      report.failed.push({ id, error: "installer pipeline is not configured" });
-      continue;
-    }
-    if (product.installers_pending !== true) {
-      await dbUpdateProduct(env, id, { installers_pending: true });
-      report.hidden.push(id);
-    }
-    if (!dispatchBuilds || !sourceReady || report.dispatched >= maxDispatch) continue;
-    const queued = await queuePresetInstallerBuild(env, product).catch(error => {
-      console.error("installer reconcile dispatch failed:", id, error?.message || String(error));
-      return false;
-    });
-    if (!queued) continue;
-    report.dispatched += 1;
-    await r2PutJSON(env, `cache/installer_dispatch/${id.replace(/[^A-Za-z0-9_-]/g, "")}.json`, { at: Date.now(), missing: status.missing }).catch(() => false);
-  }
-  return json(report, 200, { "Cache-Control": "no-store" });
-}
-
-async function handleInstallerDownload(request, url, env) {
-  const productId = String(url.searchParams.get("id") || "").trim();
-  const platform = String(url.searchParams.get("platform") || "").trim().toLowerCase();
-  if (!/^[A-Za-z0-9_-]{1,100}$/.test(productId) || !installerPlatformExtension(platform)) {
-    return json({ success: false, error: "Invalid installer request" }, 400, { "Cache-Control": "no-store" });
-  }
-  const session = parseSession(request.headers.get("Cookie"), request);
-  if (!session?.userId) return redirect(`/api/login?redirect=${encodeURIComponent(url.pathname + url.search)}`);
-  const access = await installerAccess(env, session.userId);
-  if (!access.allowed) {
-    // Redirecting to the unlock page keeps the browser flow usable; a scripted client
-    // still has to satisfy the same gates to get the file.
-    if (url.searchParams.get("redirect") === "1") return redirect("/access?return_to=" + encodeURIComponent("/download"));
-    return installerAccessDenied(access);
-  }
-  const bucket = env.STORAGE_PROD || env.STORAGE;
-  const product = await dbGetProduct(env, productId).catch(() => null);
-  const prefix = normalizeR2Prefix(product?.file_path);
-  const object = bucket && prefix ? await installerObjectFor(bucket, prefix, platform).catch(() => null) : null;
-  if (!object) return json({ success: false, error: "This leak does not have a Zyrex Installer for that platform yet." }, 404, { "Cache-Control": "no-store" });
-  const stored = await bucket.get(object.key);
-  if (!stored) return json({ success: false, error: "Installer is unavailable" }, 404, { "Cache-Control": "no-store" });
-  return new Response(stored.body, {
-    status: 200,
-    headers: {
-      "Content-Type": "application/octet-stream",
-      "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(object.filename)}`,
-      "Content-Length": String(object.size),
-      "Cache-Control": "private, max-age=300",
-      "X-Content-Type-Options": "nosniff",
-    },
-  });
-}
-
-async function handleInstallerBuildKey(request, env) {
-  const authorization = String(request.headers.get("Authorization") || "");
-  const provided = authorization.replace(/^Bearer\s+/i, "").trim();
-  if (!installerSecretMatches(provided, env.FFX_RELEASE_SOURCE_TOKEN)) return json({ success: false, error: "Unauthorized" }, 401, { "Cache-Control": "no-store" });
-  let body;
-  try { body = await request.json(); } catch (_) { return json({ success: false, error: "Invalid request" }, 400); }
-  const productId = String(body?.product_id || "").trim();
-  const releaseId = String(body?.release_id || "").trim();
-  if (!/^[A-Za-z0-9_-]{1,100}$/.test(productId) || !/^[A-Za-z0-9_-]{1,100}$/.test(releaseId)) return json({ success: false, error: "Invalid installer build" }, 400);
-  return json({ success: true, key: await deriveInstallerPayloadKey(productId, releaseId, env) }, 200, { "Cache-Control": "no-store" });
-}
-
-async function handleInstallerFfxSource(request, url, env) {
-  const expected = String(env.FFX_RELEASE_SOURCE_TOKEN || "").trim();
-  const authorization = String(request.headers.get("Authorization") || "");
-  const provided = authorization.replace(/^Bearer\s+/i, "").trim();
-  const productId = String(url.searchParams.get("id") || "").trim();
-  const releaseId = String(url.searchParams.get("release_id") || "").trim();
-  const buildAuthorized = installerSecretMatches(provided, expected);
-  const grant = buildAuthorized ? null : await installerGrantFromRequest(request, env, productId, releaseId);
-  if (!buildAuthorized && !grant) {
-    return json({ success: false, error: "Unauthorized" }, 401, { "Cache-Control": "no-store" });
-  }
-  if (grant) {
-    const access = await installerAccess(env, grant.userId);
-    if (!access.allowed) return installerAccessDenied(access);
-  }
-  if (!/^[A-Za-z0-9_-]{1,100}$/.test(productId)) {
-    return json({ success: false, error: "Invalid leak ID" }, 400, { "Cache-Control": "no-store" });
-  }
-  const product = await dbGetProduct(env, productId).catch(() => null);
-  if (!product || String(product.type || "preset").toLowerCase() !== "preset") {
-    return json({ success: false, error: "Preset not found" }, 404, { "Cache-Control": "no-store" });
-  }
-  const prefix = normalizeR2Prefix(product.file_path);
-  const bucket = env.STORAGE_PROD || env.STORAGE;
-  if (!prefix || !bucket) {
-    return json({ success: false, error: "Production source is unavailable" }, 404, { "Cache-Control": "no-store" });
-  }
-
-  let sourcePrefix = `_source_ffx/${prefix}`;
-  const testListing = await bucket.list({ prefix: sourcePrefix, limit: 5 });
-  if (!testListing.objects || !testListing.objects.some(o => /\.ffx$/i.test(o.key))) {
-    sourcePrefix = prefix;
-  }
-
-  const requestedKey = String(url.searchParams.get("file") || "");
-  if (requestedKey) {
-    let object = null;
-    let actualPrefix = prefix;
-    const relative = requestedKey.startsWith(`_source_ffx/${prefix}`)
-      ? requestedKey.slice(`_source_ffx/${prefix}`.length)
-      : requestedKey.startsWith(prefix) ? requestedKey.slice(prefix.length) : "";
-    const wantedFfx = /\.ffx$/i.test(relative);
-    // A preset is traced for a member; any other payload file is served untouched.
-    if (relative && !requestedKey.includes("..") && (wantedFfx || isSourceAssetName(relative))) {
-      if (requestedKey.startsWith(prefix) || requestedKey.startsWith(`_source_ffx/${prefix}`)) {
-        object = await bucket.get(requestedKey);
-        actualPrefix = requestedKey.startsWith("_source_ffx/") ? `_source_ffx/${prefix}` : prefix;
-        if (!object && !requestedKey.startsWith("_source_ffx/") && wantedFfx) {
-          const altKey = `_source_ffx/${requestedKey}`;
-          object = await bucket.get(altKey);
-          if (object) actualPrefix = `_source_ffx/${prefix}`;
-        }
-      }
-    }
-    if (!object) return json({ success: false, error: "Source file not found" }, 404, { "Cache-Control": "no-store" });
-    let body = object.body;
-    if (grant && wantedFfx) {
-      const raw = new Uint8Array(await object.arrayBuffer());
-      const traced = traceDownloadBytes(raw, relativeR2Name(requestedKey, actualPrefix), grant.userId, grant.username, new Date().toISOString());
-      if (!traced) return json({ success: false, error: "This preset cannot be safely traced and was not released." }, 422, { "Cache-Control": "no-store" });
-      body = traced;
-    }
-    return new Response(body, {
-      status: 200,
-      headers: {
-        "Content-Type": "application/octet-stream",
-        "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(requestedKey.slice(requestedKey.lastIndexOf("/") + 1))}`,
-        "Cache-Control": "private, no-store",
-        "X-Content-Type-Options": "nosniff",
-      },
-    });
-  }
-
-  const files = await listInstallerSources(bucket, sourcePrefix);
-  if (!files.length) return json({ success: false, error: "No FFX presets in this production folder" }, 404, { "Cache-Control": "no-store" });
-  if (url.searchParams.get("bundle") === "1" && buildAuthorized) {
-    return installerSourceBundle(bucket, sourcePrefix, productId, files);
-  }
-  // The extras stay in the leak folder and are listed separately, so the existing preset
-  // bundle stays exactly as fast as it was.
-  const assets = await listInstallerAssets(bucket, prefix);
-  return json({ success: true, id: productId, files: files.map(({ key, name, size }) => ({ key, name, size })), assets: assets.map(({ key, name, size }) => ({ key, name, size })) }, 200, { "Cache-Control": "private, no-store" });
-}
-
-async function listInstallerSources(bucket, sourcePrefix) {
-  const files = [];
-  let cursor;
-  for (let page = 0; page < 5; page++) {
-    const listed = await bucket.list({ prefix: sourcePrefix, limit: 1000, cursor });
-    for (const object of listed.objects || []) {
-      if (object.key.startsWith(sourcePrefix) && /\.ffx$/i.test(object.key) && !object.key.includes("..")) {
-        files.push({ key: object.key, name: relativeR2Name(object.key, sourcePrefix), size: object.size });
-      }
-    }
-    if (!listed.truncated || !listed.cursor) break;
-    cursor = listed.cursor;
-  }
-  return files;
-}
-
-// Pictures, videos and code never travel inside the installer, and neither do the app
-// downloads themselves. Everything else in the leak folder is payload and is fetched so
-// the build can encrypt it.
-const SOURCE_ASSET_MAX_BYTES = 40 * 1024 * 1024;
-const SOURCE_ASSET_BUDGET_BYTES = 60 * 1024 * 1024;
-const SOURCE_EXCLUDED_EXTENSIONS = new Set([
-  ".exe", ".dmg",
-  ".png", ".jpg", ".jpeg", ".jpe", ".jfif", ".webp", ".gif", ".bmp", ".dib", ".svg",
-  ".ico", ".tif", ".tiff", ".heic", ".heif", ".avif", ".psd", ".psb",
-  ".mp4", ".m4v", ".mov", ".avi", ".mkv", ".webm", ".wmv", ".flv", ".mpg", ".mpeg",
-  ".3gp", ".ogv", ".mts", ".m2ts",
-  ".json", ".jsonc", ".json5", ".jsonl", ".ndjson", ".js", ".mjs", ".cjs", ".jsx",
-  ".ts", ".tsx", ".py", ".pyw", ".html", ".htm", ".xhtml", ".css", ".scss", ".sass",
-  ".less", ".md", ".markdown", ".rst", ".txt", ".yml", ".yaml", ".toml", ".ini",
-  ".cfg", ".conf", ".properties", ".xml", ".xsl", ".xslt", ".csv", ".tsv", ".sh",
-  ".bash", ".zsh", ".fish", ".bat", ".cmd", ".ps1", ".psd1", ".psm1", ".c", ".h",
-  ".cc", ".cpp", ".cxx", ".hpp", ".cs", ".java", ".kt", ".php", ".rb", ".go", ".rs",
-  ".swift", ".lua", ".pl", ".r", ".sql", ".url", ".webloc", ".lnk", ".desktop", ".lock",
-]);
-
-function isSourceAssetName(name) {
-  const base = String(name || "").split("/").pop() || "";
-  if (!base || base.startsWith(".")) return false;
-  if (isWatermarkName(base)) return false;
-  const lower = base.toLowerCase();
-  if (lower === "thumbs.db" || lower === "desktop.ini") return false;
-  const dot = lower.lastIndexOf(".");
-  if (dot <= 0) return true;
-  return !SOURCE_EXCLUDED_EXTENSIONS.has(lower.slice(dot));
-}
-
-// The leak folder keeps its extras after the presets move into the source backup, so both
-// prefixes are inspected.
-async function listInstallerAssets(bucket, prefix) {
-  const assets = [];
-  let total = 0;
-  let cursor;
-  for (let page = 0; page < 5; page++) {
-    const listed = await bucket.list({ prefix, limit: 1000, cursor });
-    for (const object of listed.objects || []) {
-      if (!object.key.startsWith(prefix) || object.key.includes("..")) continue;
-      if (object.key.endsWith("/") || object.key === prefix) continue;
-      const name = relativeR2Name(object.key, prefix);
-      if (!name || !isSourceAssetName(name)) continue;
-      const size = Number(object.size) || 0;
-      if (!size || size > SOURCE_ASSET_MAX_BYTES) continue;
-      if (total + size > SOURCE_ASSET_BUDGET_BYTES) continue;
-      total += size;
-      assets.push({ key: object.key, name, size });
-    }
-    if (!listed.truncated || !listed.cursor) break;
-    cursor = listed.cursor;
-  }
-  return assets;
-}
-
-
-// Building one leak used to cost one Worker request per preset, which is what exhausted
-// the zone's daily quota during a full backfill. The bundle answers the whole pack in a
-// single request: magic, file count, then (name length, data length, name, data) per
-// preset — a layout the build tool parses directly.
-const SOURCE_BUNDLE_MAGIC = "ZYXSRC1\n";
-const SOURCE_BUNDLE_MAX_BYTES = 48 * 1024 * 1024;
-
-async function installerSourceBundle(bucket, sourcePrefix, productId, files) {
-  const declared = files.reduce((sum, file) => sum + (Number(file.size) || 0), 0);
-  if (declared > SOURCE_BUNDLE_MAX_BYTES) {
-    return json({ success: false, error: "This pack is too large for a single transfer; request the files one by one.", code: "BUNDLE_TOO_LARGE" }, 413, { "Cache-Control": "no-store" });
-  }
-  const encoder = new TextEncoder();
-  const magic = encoder.encode(SOURCE_BUNDLE_MAGIC);
-  const chunks = [];
-  let total = magic.length + 4;
-  for (const file of files) {
-    const stored = await bucket.get(file.key);
-    if (!stored) continue;
-    const name = encoder.encode(file.name);
-    const data = new Uint8Array(await stored.arrayBuffer());
-    const header = new DataView(new ArrayBuffer(8));
-    header.setUint32(0, name.length, false);
-    header.setUint32(4, data.length, false);
-    chunks.push(new Uint8Array(header.buffer), name, data);
-    total += 8 + name.length + data.length;
-  }
-  if (!chunks.length) return json({ success: false, error: "No FFX presets in this production folder" }, 404, { "Cache-Control": "no-store" });
-  if (total > SOURCE_BUNDLE_MAX_BYTES + 65536) {
-    return json({ success: false, error: "This pack is too large for a single transfer; request the files one by one.", code: "BUNDLE_TOO_LARGE" }, 413, { "Cache-Control": "no-store" });
-  }
-  const output = new Uint8Array(total);
-  output.set(magic, 0);
-  new DataView(output.buffer).setUint32(magic.length, chunks.length / 3, false);
-  let offset = magic.length + 4;
-  for (const chunk of chunks) {
-    output.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return new Response(output, {
-    status: 200,
-    headers: {
-      "Content-Type": "application/octet-stream",
-      "Content-Length": String(output.length),
-      "Cache-Control": "private, no-store",
-      "X-Zyrex-Source-Count": String(chunks.length / 3),
-      "X-Content-Type-Options": "nosniff",
-    },
-  });
-}
-
-// Both the leak folder and the relocated backup can hold the preset sources an
-// installer is built from.
-function presetInstallerPipelineReady(env) {
-  return Boolean(String(env.FFX_RELEASE_GITHUB_TOKEN || "").trim())
-    && Boolean(String(env.FFX_RELEASE_SOURCE_TOKEN || "").trim());
-}
-
-async function presetInstallerSourceReady(env, product) {
-  const prefix = normalizeR2Prefix(product && product.file_path);
-  const bucket = env.STORAGE_PROD || env.STORAGE;
-  if (!prefix || !bucket) return false;
-  const listing = await bucket.list({ prefix, limit: 1000 });
-  if ((listing.objects || []).some(object => object.key.startsWith(prefix) && /\.ffx$/i.test(object.key))) return true;
-  const backupListing = await bucket.list({ prefix: `_source_ffx/${prefix}`, limit: 10 });
-  return (backupListing.objects || []).some(object => /\.ffx$/i.test(object.key));
-}
-
-async function queuePresetInstallerBuild(env, product) {
-  const githubToken = String(env.FFX_RELEASE_GITHUB_TOKEN || "").trim();
-  const repository = String(env.FFX_RELEASE_REPOSITORY || "reyliar/zyrex-web").trim();
-  if (!presetInstallerPipelineReady(env) || !product || String(product.type || "preset").toLowerCase() !== "preset") return false;
-  if (!(await presetInstallerSourceReady(env, product))) return false;
-  const response = await fetch(`https://api.github.com/repos/${repository}/dispatches`, {
-    method: "POST",
-    headers: {
-      "Authorization": `Bearer ${githubToken}`,
-      "Accept": "application/vnd.github+json",
-      "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": "Zyrex-Preset-Release",
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ event_type: "zyrex_preset_published", client_payload: { product_id: String(product.id || "") } }),
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!response.ok) throw new Error(`GitHub release dispatch failed (${response.status})`);
-  return true;
-}
-
-const LEAK_ANNOUNCE_CLAIM_MS = 5 * 60 * 1000;
-// A leak that waited days for its installers is not news any more, so a backfill reveals it
-// without posting another message in the announcement channel.
-const LEAK_ANNOUNCE_MAX_AGE_MS = 48 * 60 * 60 * 1000;
-const leakAnnounceLocks = new Set();
-
-// A preset is shared only after CI has published both installers, so the announcement can
-// never land on a leak whose app download is still missing. The claim marker keeps the
-// second platform upload and the cron sweep from posting the same leak twice.
-async function announcePendingLeak(env, productId) {
-  const id = String(productId || "").trim();
-  if (!id || leakAnnounceLocks.has(id)) return false;
-  const product = await dbGetProduct(env, id).catch(() => null);
-  if (!product || product.installers_pending !== true) return false;
-  if (String(product.type || "preset").toLowerCase() !== "preset") return false;
-  const status = await installerStatusPayload(env, id, product).catch(() => null);
-  if (!status || (status.missing || []).length) return false;
-  const created = Date.parse(String(product.created_at || product.updated_at || "")) || 0;
-  if (!created || Date.now() - created > LEAK_ANNOUNCE_MAX_AGE_MS) {
-    await dbUpdateProduct(env, id, { installers_pending: false });
-    return false;
-  }
-  const claimKey = `cache/leak_announce_claims/${id.replace(/[^A-Za-z0-9_-]/g, "")}.json`;
-  const claim = await r2GetJSON(env, claimKey, null).catch(() => null);
-  if (claim && Date.now() - Number(claim.at || 0) < LEAK_ANNOUNCE_CLAIM_MS) return false;
-  const claimToken = crypto.randomUUID();
-  await r2PutJSON(env, claimKey, { at: Date.now(), token: claimToken }).catch(() => false);
-  const confirmed = await r2GetJSON(env, claimKey, null).catch(() => null);
-  if (!confirmed || confirmed.token !== claimToken) return false;
-  leakAnnounceLocks.add(id);
-  try {
-    const announced = await announceProductToDiscord(env, product).catch(() => false);
-    if (!announced) return false;
-    await dbUpdateProduct(env, id, {
-      installers_pending: false,
-      installers_announced_at: new Date().toISOString(),
-    });
-    await env.STORAGE.delete(claimKey).catch(() => false);
-    return true;
-  } finally {
-    leakAnnounceLocks.delete(id);
-  }
-}
-
-// A leak whose build was never dispatched - files added after publishing, a failed dispatch, a
-// dropped webhook - would otherwise never get its installer. Every scheduled tick looks at the
-// newest leaks that still miss a platform and asks CI again, at most once every twenty minutes
-// per leak and two builds per run, so the sweep stays cheap.
-const INSTALLER_SWEEP_INTERVAL_MS = 10 * 60 * 1000;
-const INSTALLER_SWEEP_RETRY_MS = 20 * 60 * 1000;
-const INSTALLER_SWEEP_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
-
-async function sweepMissingInstallers(env) {
-  const lockKey = "cache/installer_sweep/last.json";
-  const lock = await r2GetJSON(env, lockKey, null).catch(() => null);
-  if (lock && Date.now() - Number(lock.at || 0) < INSTALLER_SWEEP_INTERVAL_MS) return { skipped: true };
-  await r2PutJSON(env, lockKey, { at: Date.now() }).catch(() => false);
-  const products = await dbGetProducts(env).catch(() => []);
-  let checked = 0;
-  let queued = 0;
-  for (const product of products) {
-    if (String(product?.type || "preset").toLowerCase() !== "preset") continue;
-    const created = Date.parse(String(product.created_at || product.updated_at || "")) || 0;
-    if (!created || Date.now() - created > INSTALLER_SWEEP_MAX_AGE_MS) continue;
-    if (checked >= 12) break;
-    checked += 1;
-    const id = String(product.id || "");
-    const status = await installerStatusPayload(env, id, product).catch(() => null);
-    if (!status) continue;
-    if (!status.missing.length) {
-      // Both builds are in place, so any preset source still sitting in the leak folder is
-      // moved into the backup prefix and stops showing up next to the app downloads.
-      const bucket = env.STORAGE_PROD || env.STORAGE;
-      const prefix = normalizeR2Prefix(product.file_path);
-      if (bucket && prefix) {
-        const relocated = await relocateLeakSources(env, bucket, prefix, id).catch(() => null);
-        if (relocated && relocated.moved) console.log("installer sources relocated:", id, relocated.moved);
-      }
-      // A build that finished outside the publish callback is shared from the sweep.
-      const announced = await announcePendingLeak(env, id).catch(() => false);
-      if (announced) console.log("installer announcement sent:", id);
-      continue;
-    }
-    const markerKey = `cache/installer_dispatch/${id.replace(/[^A-Za-z0-9_-]/g, "")}.json`;
-    const marker = await r2GetJSON(env, markerKey, null).catch(() => null);
-    if (marker && Date.now() - Number(marker.at || 0) < INSTALLER_SWEEP_RETRY_MS) continue;
-    if (queued >= 2) break;
-    const dispatched = await queuePresetInstallerBuild(env, product).catch(error => {
-      console.error("installer sweep dispatch failed:", id, error?.message || String(error));
-      return false;
-    });
-    if (!dispatched) continue;
-    queued += 1;
-    await r2PutJSON(env, markerKey, { at: Date.now(), missing: status.missing }).catch(() => false);
-    console.log("installer sweep queued:", id, status.missing.join(","));
-  }
-  return { checked, queued };
-}
-
 function relativeR2Name(key, prefix) {
   return key.slice(prefix.length).replace(/\\/g, "/").replace(/^\/+/, "");
 }
@@ -3696,14 +2550,10 @@ function isDownloadableR2Object(obj, prefix) {
   return !isWatermarkName(name);
 }
 
-// A leak that already ships a Zyrex installer carries its presets inside the installer's
-// encrypted payload, so the archive drops the bare .ffx files. A leak without an
-// installer keeps them, otherwise its download would be empty.
+// Every downloadable object in a leak folder is pack content now: presets ship as the
+// real .ffx files the creator uploaded, so the archive lists them like anything else.
 function archiveObjects(objects, prefix) {
-  const downloadable = (objects || []).filter(object => isDownloadableR2Object(object, prefix));
-  const hasInstaller = downloadable.some(object => /\.(exe|dmg)$/i.test(object.key));
-  if (!hasInstaller) return downloadable;
-  return downloadable.filter(object => !/\.ffx$/i.test(object.key));
+  return (objects || []).filter(object => isDownloadableR2Object(object, prefix));
 }
 
 function safeDecode(value) {
@@ -3750,8 +2600,8 @@ function scorePrefixMatch(prefix, resourceName, productId, product) {
     if (!target) continue;
     if (resourceSlug === target) best = Math.max(best, 100);
     else if (prefixSlug === target) best = Math.max(best, 95);
-    else if (resourceSlug.includes(target) || target.includes(resourceSlug)) best = Math.max(best, 80);
-    else if (prefixSlug.includes(target) || target.includes(prefixSlug)) best = Math.max(best, 60);
+    else if (resourceSlug.length >= 6 && target.length >= 6 && (resourceSlug.includes(target) || target.includes(resourceSlug))) best = Math.max(best, 80);
+    else if (prefixSlug.length >= 8 && target.length >= 8 && (prefixSlug.includes(target) || target.includes(prefixSlug))) best = Math.max(best, 60);
   }
   return best;
 }
@@ -5570,23 +4420,6 @@ function normalizeProductNotifications(list) {
   return Array.isArray(list) ? list.map(normalizeProductNotification) : list;
 }
 
-// The bot turns recent products into bell items, so a preset waiting for its app build
-// has to be dropped here before it reaches the member.
-async function filterPendingProductNotifications(env, list) {
-  if (!Array.isArray(list) || !list.length) return list;
-  const pending = new Set(
-    (await dbReadProductCatalog(env).catch(() => []))
-      .filter(product => product && product.installers_pending === true)
-      .map(product => String(product.id || ""))
-      .filter(Boolean)
-  );
-  if (!pending.size) return list;
-  return list.filter(item => {
-    const id = String((item && item.id) || "");
-    return !id.startsWith("prod_") || !pending.has(id.slice("prod_".length));
-  });
-}
-
 function filterAccountNotifications(list, notificationPrefs, followPrefs) {
   const prefs = notificationPrefs && typeof notificationPrefs === "object" ? notificationPrefs : {};
   const follows = followPrefs && typeof followPrefs === "object" ? followPrefs : {};
@@ -5893,14 +4726,17 @@ async function fetchProductHint(productId, session, env) {
 
 
 async function resolveProductionPrefix(env, productId, hintPath, product = null) {
-  const prodBucket = env.STORAGE_PROD || env.STORAGE;
+  const buckets = [env.STORAGE_PROD, env.STORAGE].filter(Boolean);
+  if (!buckets.length) return "";
+
   const candidates = [];
   const seenCandidates = new Set();
   const addCandidate = value => {
-    const prefix = normalizeR2Prefix(value);
-    if (prefix && !seenCandidates.has(prefix)) {
-      seenCandidates.add(prefix);
-      candidates.push(prefix);
+    for (const prefix of [preserveR2Prefix(value), normalizeR2Prefix(value)]) {
+      if (prefix && !seenCandidates.has(prefix)) {
+        seenCandidates.add(prefix);
+        candidates.push(prefix);
+      }
     }
   };
 
@@ -5913,10 +4749,37 @@ async function resolveProductionPrefix(env, productId, hintPath, product = null)
     addCandidate(productId);
   }
 
-  for (const prefix of candidates) {
-    if (await prefixHasDownloadableFiles(prodBucket, prefix)) return prefix;
+  for (const bucket of buckets) {
+    for (const prefix of candidates) {
+      if (await prefixHasDownloadableFiles(bucket, prefix)) return prefix;
+    }
   }
 
+  // If an explicit file_path/hintPath was provided, check within that same editor folder
+  // (handles trailing spaces or case differences in the resource folder name) without ever
+  // falling back to an unrelated creator's folder.
+  const explicitPaths = [hintPath, product?.file_path, product?.cloud_path, product?.path]
+    .map(v => String(v || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, ""))
+    .filter(Boolean);
+  for (const explicit of explicitPaths) {
+    const parts = explicit.split("/").filter(Boolean);
+    if (parts.length >= 2) {
+      const editorPrefix = parts[0] + "/";
+      const expectedSlug = slugify(parts.slice(1).join("/"));
+      for (const bucket of buckets) {
+        const sub = await bucket.list({ prefix: editorPrefix, delimiter: "/" }).catch(() => null);
+        for (const resPrefix of sub?.delimitedPrefixes || []) {
+          const resName = resPrefix.slice(editorPrefix.length).replace(/\/$/, "");
+          if (slugify(resName) === expectedSlug && await prefixHasDownloadableFiles(bucket, resPrefix)) {
+            return resPrefix;
+          }
+        }
+      }
+    }
+    return "";
+  }
+
+  const prodBucket = buckets[0];
   const matches = [];
   const topList = await prodBucket.list({ delimiter: "/" });
   for (const topPrefix of topList.delimitedPrefixes || []) {
@@ -5941,8 +4804,7 @@ async function resolveProductionPrefix(env, productId, hintPath, product = null)
   }
 
   matches.sort((a, b) => b.score - a.score);
-  if (matches.length > 0 && matches[0].score > 0) return matches[0].prefix;
-  if (matches.length === 1) return matches[0].prefix;
+  if (matches.length > 0 && matches[0].score >= 80) return matches[0].prefix;
   return "";
 }
 
@@ -6324,6 +5186,437 @@ function traceDownloadBytes(bytes, fileName, discordId, username = "", downloade
 function traceIsDisabled(env) {
   const flag = String((env && env.FFX_TRACE) || "").trim().toLowerCase();
   return flag === "off" || flag === "0" || flag === "false" || flag === "disabled";
+}
+
+// ── Zyrex credit written into every shipped .ffx ──────────────────────────────
+// The credit travels in the preset's own XMP packet, paid for out of the padding the
+// packet already carries, so the file keeps its exact byte length and its preset body
+// stays untouched. It is written once, when the leak is uploaded, instead of being
+// stamped on download: every copy of the pack then carries the brand, whether it came
+// from the site, the archive cache or a mirror.
+const ZYREX_CREDIT_TAG = "zyrex:Credit";
+const ZYREX_CREDIT_TEXT = "Leaked by Zyrex - zyrexediting.xyz - discord.gg/4J3tars4QS";
+// The credit and the per-download trace both live in the same padding block, so the
+// credit leaves the same minimum the trace itself needs instead of eating the whole block.
+const ZYREX_CREDIT_MIN_FREE = 64;
+
+function zyrexCreditElement() {
+  const openTag = "<" + ZYREX_CREDIT_TAG + ' xmlns:zyrex="' + TRACE_XMP_NS + '">';
+  return openTag + ZYREX_CREDIT_TEXT + "</" + ZYREX_CREDIT_TAG + ">";
+}
+
+function zyrexCreditPresent(bytes) {
+  if (!bytes || !bytes.length) return false;
+  return traceContainsBytes(bytes, traceTextEncoder().encode(ZYREX_CREDIT_TAG));
+}
+
+// Returns the credited bytes, or null when the preset cannot carry the credit (no XMP
+// packet, no padding left, or the result would not verify byte for byte).
+function zyrexCreditFfx(bytes) {
+  const parts = traceSplitFfx(bytes);
+  if (!parts || !parts.tail.length) return null;
+  const text = traceTextDecoder().decode(parts.tail);
+  if (!text.startsWith("<?xpacket")) return null;
+  if (text.includes("<" + ZYREX_CREDIT_TAG)) return null;
+  const endAt = text.lastIndexOf(TRACE_XMP_END);
+  if (endAt < 0) return null;
+  const closeAt = text.lastIndexOf(TRACE_XMP_CLOSE, endAt);
+  if (closeAt < 0) return null;
+  let padStart = endAt;
+  while (padStart > 0 && /\s/.test(text[padStart - 1])) padStart--;
+  const padding = endAt - padStart;
+  const element = zyrexCreditElement();
+  if (padding < element.length + ZYREX_CREDIT_MIN_FREE) return null;
+  const outText = text.slice(0, closeAt) + element +
+    text.slice(closeAt, padStart) +
+    text.slice(padStart, endAt).slice(element.length) +
+    text.slice(endAt);
+  if (outText.length !== text.length) return null;
+  const encoded = traceTextEncoder().encode(outText);
+  if (encoded.length !== parts.tail.length) return null;
+  const out = new Uint8Array(bytes.length);
+  out.set(parts.container, 0);
+  out.set(encoded, parts.container.length);
+  if (out.length !== bytes.length) return null;
+  for (let i = 0; i < parts.container.length; i++) {
+    if (out[i] !== parts.container[i]) return null;
+  }
+  if (!zyrexCreditPresent(out)) return null;
+  return out;
+}
+
+// Credits every .ffx under one leak folder. Files already carrying the credit, folders
+// that are not presets and anything past the size cap are left exactly as stored.
+const ZYREX_CREDIT_MAX_FILES = 400;
+
+async function creditLeakFfx(env, prefix, { isProdBucket = true, maxFiles = ZYREX_CREDIT_MAX_FILES } = {}) {
+  const bucket = isProdBucket ? (env.STORAGE_PROD || env.STORAGE) : env.STORAGE;
+  const normalized = normalizeR2Prefix(prefix);
+  const cap = Math.max(1, Math.min(ZYREX_CREDIT_MAX_FILES, Number(maxFiles) || ZYREX_CREDIT_MAX_FILES));
+  if (!bucket || !normalized) return { credited: 0, skipped: 0, files: [] };
+  const objects = await r2List(env, normalized, isProdBucket).catch(() => []);
+  let credited = 0;
+  let skipped = 0;
+  const files = [];
+  for (const object of objects) {
+    if (credited + skipped >= cap) break;
+    if (!/\.ffx$/i.test(object.key)) continue;
+    const size = Number(object.size);
+    if (!Number.isSafeInteger(size) || size <= 0 || size > TRACE_MAX_FILE_BYTES) { skipped += 1; continue; }
+    try {
+      // A file this Worker already credited says so in its metadata, so a repeated pass
+      // costs one HEAD per preset instead of downloading it again.
+      const head = await bucket.head(object.key).catch(() => null);
+      if (String(head?.customMetadata?.zyrex_credit || "") === "1") { skipped += 1; continue; }
+      const stored = await bucket.get(object.key);
+      if (!stored) { skipped += 1; continue; }
+      const bytes = new Uint8Array(await stored.arrayBuffer());
+      if (zyrexCreditPresent(bytes)) { skipped += 1; continue; }
+      const creditedBytes = zyrexCreditFfx(bytes);
+      if (!creditedBytes) { skipped += 1; continue; }
+      const name = relativeR2Name(object.key, normalized);
+      await bucket.put(object.key, creditedBytes, {
+        httpMetadata: { contentType: "application/octet-stream" },
+        customMetadata: { zyrex_credit: "1", credited_at: new Date().toISOString() },
+      });
+      credited += 1;
+      files.push(name);
+    } catch (error) {
+      console.warn("FFX credit skipped:", object.key, error?.message || String(error));
+      skipped += 1;
+    }
+  }
+  return { credited, skipped, files };
+}
+
+// Which file in a leak folder is the retired Zyrex app. The build wrote it as
+// "<Leak name>.exe/.dmg" and stamped its own metadata on the object, so a plugin or a
+// bundled tool that happens to ship as .exe is never mistaken for it.
+async function isRetiredAppObject(bucket, object, product) {
+  if (!/\.(exe|dmg)$/i.test(object.key) || isWatermarkName(object.key)) return false;
+  const base = String(object.key).split("/").pop().replace(/\.(exe|dmg)$/i, "").trim().toLowerCase();
+  const name = String(product?.name || "").trim().toLowerCase();
+  if (name && base === name) return true;
+  const head = await bucket.head(object.key).catch(() => null);
+  const meta = head?.customMetadata || {};
+  return Boolean(meta.platform || meta.release_id);
+}
+
+// Rebuilds one leak folder for direct downloads: the preset sources that were relocated
+// into the build backup go back where they were uploaded from, the app binaries are
+// deleted, and the presets get the Zyrex credit. The archive cache is dropped so the next
+// download packs what the folder holds now.
+async function maintainLeakFolder(env, product, { dryRun = false } = {}) {
+  const id = String(product?.id || "").trim();
+  const prefix = normalizeR2Prefix(product?.file_path);
+  const bucket = env.STORAGE_PROD || env.STORAGE;
+  const summary = {
+    id,
+    product: String(product?.name || ""),
+    prefix,
+    restored: 0,
+    installers_removed: 0,
+    release_notes_removed: 0,
+    credited: 0,
+    credit_skipped: 0,
+    archives_cleared: 0,
+    pending_cleared: Boolean(product?.installers_pending),
+    migrated: false,
+  };
+  if (!prefix || !bucket) {
+    summary.error = "No storage prefix";
+    return summary;
+  }
+
+  const listing = await r2List(env, prefix, true).catch(() => []);
+  for (const object of listing) {
+    if (!(await isRetiredAppObject(bucket, object, product))) continue;
+    summary.installers_removed += 1;
+    if (!dryRun) await bucket.delete(object.key).catch(() => null);
+  }
+
+  // The app's release folders (Windows/<Leak>/, macOS/<Leak>/) hold only Zyrex notes, so
+  // they leave with the app. The same notes at the top of the leak folder stay.
+  for (const object of listing) {
+    if (!isAppReleaseNoteKey(object.key)) continue;
+    summary.release_notes_removed += 1;
+    if (!dryRun) await bucket.delete(object.key).catch(() => null);
+  }
+
+  const backupPrefix = `_source_ffx/${prefix}`;
+  const backups = await r2List(env, backupPrefix, true).catch(() => []);
+  summary.restored = backups.filter(object => {
+    const relative = object.key.slice(backupPrefix.length);
+    return relative && !relative.endsWith("/");
+  }).length;
+  if (dryRun) return summary;
+
+  // Older builds kept the binaries in a per-platform folder of their own.
+  try {
+    const legacy = await bucket.list({ prefix: `installers/${id}/`, limit: 100 });
+    for (const object of legacy.objects || []) await bucket.delete(object.key).catch(() => null);
+  } catch (_) {}
+
+  for (const object of backups) {
+    const relative = object.key.slice(backupPrefix.length);
+    if (!relative || relative.endsWith("/")) continue;
+    const target = prefix + relative;
+    const existing = await bucket.head(target).catch(() => null);
+    // An empty placeholder left behind by the old relocation is not a file, so the
+    // backup still wins over it.
+    if (!existing || !(Number(existing.size) > 0)) {
+      const stored = await bucket.get(object.key).catch(() => null);
+      if (!stored) continue;
+      await bucket.put(target, stored.body, {
+        httpMetadata: { contentType: "application/octet-stream" },
+        customMetadata: { product_id: id, restored_at: new Date().toISOString() },
+      }).catch(() => null);
+    }
+    await bucket.delete(object.key).catch(() => null);
+  }
+
+  const credit = await creditLeakFfx(env, prefix).catch(() => ({ credited: 0, skipped: 0 }));
+  summary.credited = credit.credited || 0;
+  summary.credit_skipped = credit.skipped || 0;
+  summary.archives_cleared = await clearArchiveCache(env, id).catch(() => 0);
+  await dbUpdateProduct(env, id, { installers_pending: false, app_removed_at: new Date().toISOString() }).catch(() => null);
+  summary.migrated = true;
+  return summary;
+}
+
+function isPresetLeakProduct(product) {
+  if (!product || typeof product !== "object") return false;
+  if (isScenepackProduct(product)) return false;
+  return String(product.type || "").toLowerCase() === "preset";
+}
+
+// The two notes the release build wrote into its Windows/ and macOS/ folders. Matching is
+// done on letters and digits only, so "LEAKED BY ZYREX.txt" and "Leaked by Zyrex.txt" are
+// the same note.
+function isZyrexNoteName(name) {
+  const key = String(name || "");
+  const slash = key.lastIndexOf("/");
+  const base = slash === key.length - 1 ? "" : key.slice(slash + 1);
+  if (!base) return false;
+  const norm = base.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return norm === "leakedbyzyrextxt" || norm === "visitformoreresourcesurl" || norm === "visitformoreleaksurl";
+}
+
+// A leak released while the app existed still carries that release folder, which holds
+// nothing but the two Zyrex notes. Only notes are ever deleted here, so a real file that
+// happens to live under a Windows/ or macOS/ folder is never touched.
+function isAppReleaseNoteKey(key) {
+  return /(^|\/)(windows|macos)\//i.test(String(key || "")) && isZyrexNoteName(key);
+}
+
+// One-time migration: every leak published while the installer app existed still has the
+// app binary in its folder and its presets parked in the build backup. The sweep repairs
+// one leak per run so the catalogue converges on its own, and stops retrying a leak that
+// failed three times so a single broken folder cannot block the rest.
+const LEAK_MIGRATION_INTERVAL_MS = 5 * 60 * 1000;
+const LEAK_MIGRATION_MAX_ATTEMPTS = 3;
+
+async function sweepRetiredAppLeaks(env) {
+  const lockKey = "cache/leak_migration/last.json";
+  const lock = await r2GetJSON(env, lockKey, null).catch(() => null);
+  if (lock && Date.now() - Number(lock.at || 0) < LEAK_MIGRATION_INTERVAL_MS) return { skipped: true };
+  const products = await dbGetProducts(env).catch(() => []);
+  const pending = (Array.isArray(products) ? products : [])
+    .filter(product => isPresetLeakProduct(product) && product.file_path && !product.app_removed_at)
+    .filter(product => Number(product.app_removal_attempts || 0) < LEAK_MIGRATION_MAX_ATTEMPTS)
+    .sort((a, b) => String(a.created_at || "").localeCompare(String(b.created_at || "")));
+  if (!pending.length) return { done: true };
+  await r2PutJSON(env, lockKey, { at: Date.now() }).catch(() => false);
+  const product = pending[0];
+  const id = String(product.id || "");
+  try {
+    const summary = await maintainLeakFolder(env, product);
+    return { id, ...summary };
+  } catch (error) {
+    const attempts = Number(product.app_removal_attempts || 0) + 1;
+    await dbUpdateProduct(env, id, { app_removal_attempts: attempts }).catch(() => null);
+    console.error("Leak migration failed:", id, attempts, error?.message || String(error));
+    return { id, error: error?.message || String(error), attempts };
+  }
+}
+
+
+// ── Founder leak panel ────────────────────────────────────────────────────────
+// The public catalogue drops hidden and deleted entries before they leave the Worker,
+// so the panel reads the raw rows and joins the override document itself. That is the
+// only place a founder can see a leak they removed and put it back.
+const LEAK_PANEL_BULK_MAX = 50;
+const LEAK_PANEL_FILE_MAX = 2000;
+const LEAK_PANEL_CREDIT_CHECK_MAX = 120;
+
+function leakPanelRow(product, entry) {
+  const merged = entry ? applyProductOverride(product, entry) : product;
+  return {
+    id: String(merged.id || ""),
+    name: String(merged.name || merged.title || ""),
+    category: String(merged.category || "others"),
+    creator: String(merged.creator_username || merged.creator_nickname || merged.author_name || ""),
+    creator_nickname: String(merged.creator_nickname || merged.creator_username || ""),
+    creator_social_url: String(merged.creator_social_url || ""),
+    creator_avatar: String(merged.creator_avatar || ""),
+    creator_platform: String(merged.creator_platform || ""),
+    creator_account_id: String(merged.creator_account_id || ""),
+    uploader: String(merged.uploader_name || merged.credited_uploader_name || merged.author_name || ""),
+    uploader_id: String(merged.uploader_id || merged.author_id || merged.credited_uploader_id || ""),
+    tags: String(Array.isArray(merged.tags) ? merged.tags.join(", ") : (merged.tags || "")),
+    source_url: String(merged.source_url || merged.product_url || ""),
+    downloads: Number(merged.downloads) || 0,
+    views: Number(merged.views) || 0,
+    created_at: String(merged.created_at || ""),
+    file_path: String(merged.file_path || ""),
+    thumbnail: String(merged.thumbnail || merged.cdn_thumbnail || ""),
+    password: String(merged.password || ""),
+    description: String(merged.description || merged.desc || ""),
+    hidden: Boolean(entry && entry.hidden),
+    deleted: Boolean(entry && entry.deleted),
+    overridden: Boolean(entry),
+    override_updated_at: (entry && entry.updated_at) || null,
+    override_updated_by: (entry && entry.updated_by) || "",
+    app_removed: Boolean(product && product.app_removed_at),
+    status: entry && entry.deleted ? "deleted" : entry && entry.hidden ? "hidden" : "live",
+  };
+}
+
+async function leakPanelRows(env) {
+  const [products, overrides] = await Promise.all([
+    dbGetProducts(env).catch(() => []),
+    readProductOverrides(env, { fresh: true }).catch(() => ({ items: {} })),
+  ]);
+  const items = (overrides && overrides.items) || {};
+  return (Array.isArray(products) ? products : [])
+    // The console is about leaks; plugins, audios and scenepacks have their own pages.
+    .filter(product => product && product.id && isPresetLeakProduct(product))
+    .map(product => leakPanelRow(product, items[String(product.id)] || null));
+}
+
+function leakFileKind(name) {
+  const base = String(name || "").split("/").pop();
+  if (isWatermarkName(base)) return "note";
+  if (/\.ffx$/i.test(base)) return "preset";
+  if (/\.(exe|dmg|msi|pkg)$/i.test(base)) return "app";
+  if (/\.(zip|rar|7z|tar|gz)$/i.test(base)) return "archive";
+  if (/\.(png|jpe?g|webp|gif|svg|bmp|tiff?|psd)$/i.test(base)) return "image";
+  if (/\.(mp4|mov|webm|mkv|avi|m4v)$/i.test(base)) return "video";
+  if (/\.(mp3|wav|aac|ogg|flac|m4a)$/i.test(base)) return "audio";
+  if (/\.(aep|aepx|prproj|drp|mogrt|cube|setting)$/i.test(base)) return "project";
+  return "other";
+}
+
+// Everything the panel shows about one leak folder: the files a member would download,
+// whether each preset already carries the Zyrex credit, and what is left of the retired
+// app (binaries, the build backup, a cached archive).
+async function leakFolderReport(env, product) {
+  const id = String(product && product.id || "");
+  let prefix = preserveR2Prefix(product && product.file_path) || normalizeR2Prefix(product && product.file_path);
+  const bucket = env.STORAGE_PROD || env.STORAGE;
+  const report = {
+    id,
+    prefix,
+    files: [],
+    totals: { files: 0, bytes: 0, presets: 0, credited: 0, uncredited: 0, app: 0, notes: 0 },
+    backup_files: 0,
+    report_error: "",
+  };
+  if (!prefix || !bucket) {
+    report.report_error = "This leak has no storage folder.";
+    return report;
+  }
+  let listing = await r2List(env, prefix, true).catch(() => []);
+  let activeBucket = bucket;
+  if (listing.length === 0) {
+    const resolved = await resolveProductionPrefix(env, id, product && product.file_path, product).catch(() => "");
+    if (resolved) {
+      prefix = resolved;
+      report.prefix = resolved;
+      listing = await r2List(env, resolved, true).catch(() => []);
+      if (listing.length === 0 && env.STORAGE) {
+        listing = await r2List(env, resolved, false).catch(() => []);
+        if (listing.length > 0) activeBucket = env.STORAGE;
+      }
+    }
+  }
+  for (const object of listing.slice(0, LEAK_PANEL_FILE_MAX)) {
+    const name = relativeR2Name(object.key, prefix);
+    if (!name) continue;
+    const kind = leakFileKind(name);
+    report.files.push({ name, size: Number(object.size) || 0, kind, credited: null });
+    report.totals.files += 1;
+    report.totals.bytes += Number(object.size) || 0;
+    if (kind === "preset") report.totals.presets += 1;
+    if (kind === "app") report.totals.app += 1;
+    if (kind === "note") report.totals.notes += 1;
+  }
+  // A credit check is one HEAD per preset, so it stops at a bounded number of files.
+  let checked = 0;
+  for (const file of report.files) {
+    if (file.kind !== "preset") continue;
+    if (checked >= LEAK_PANEL_CREDIT_CHECK_MAX) break;
+    checked += 1;
+    const head = await activeBucket.head(prefix + file.name).catch(() => null);
+    file.credited = String(head?.customMetadata?.zyrex_credit || "") === "1";
+    if (file.credited) report.totals.credited += 1;
+    else report.totals.uncredited += 1;
+  }
+  const backup = await r2List(env, `_source_ffx/${prefix}`, true).catch(() => []);
+  report.backup_files = backup.length;
+  report.files.sort((a, b) => a.name.localeCompare(b.name));
+  return report;
+}
+
+async function handleLeakBulk(env, request, body, actor) {
+  const ids = (Array.isArray(body.ids) ? body.ids : []).map(value => String(value || "").trim()).filter(Boolean);
+  const action = String(body.action || "").trim().toLowerCase();
+  if (!ids.length) return { success: false, error: "Select at least one leak.", status: 400 };
+  if (ids.length > LEAK_PANEL_BULK_MAX) return { success: false, error: `At most ${LEAK_PANEL_BULK_MAX} leaks per request.`, status: 400 };
+  const results = [];
+  for (const id of ids) {
+    try {
+      if (action === "maintain") {
+        const product = await dbGetProduct(env, id);
+        if (!product) { results.push({ id, success: false, error: "Not found" }); continue; }
+        const summary = await maintainLeakFolder(env, product);
+        results.push({ id, success: !summary.error, ...summary });
+        continue;
+      }
+      if (action === "purge-archives") {
+        const deleted = await clearArchiveCache(env, id);
+        results.push({ id, success: true, deleted });
+        continue;
+      }
+      if (action === "hide" || action === "show") {
+        // "Show" republishes a leak that was deleted as well, otherwise a hidden switch
+        // could not bring back a row that was removed from the catalogue.
+        const saved = await saveProductOverride(env, id, {}, {
+          actor,
+          hidden: action === "hide",
+          deleted: action === "hide" ? undefined : false,
+          action,
+        });
+        results.push({ id, success: saved.saved, version: saved.version });
+        continue;
+      }
+      if (action === "delete") {
+        await dbDeleteProduct(env, id).catch(() => false);
+        const saved = await saveProductOverride(env, id, {}, { actor, deleted: true, hidden: true, action: "delete" });
+        results.push({ id, success: saved.saved, version: saved.version });
+        continue;
+      }
+      if (action === "restore") {
+        const restored = await clearProductOverride(env, id, actor);
+        results.push({ id, success: restored.saved, removed: restored.removed });
+        continue;
+      }
+      return { success: false, error: "Unknown action.", status: 400 };
+    } catch (error) {
+      results.push({ id, success: false, error: error?.message || String(error) });
+    }
+  }
+  return { success: true, action, results };
 }
 
 // Reads and traces every downloadable preset for one download, so the archive's
@@ -6927,6 +6220,7 @@ function scrapeCollectUrls(payload, found = [], depth = 0) {
       const value = token.replace(/[),.;]+$/, "");
       try {
         const parsed = new URL(value);
+        if (parsed.protocol === "http:") parsed.protocol = "https:";
         if (parsed.protocol === "https:" && !found.includes(parsed.toString())) found.push(parsed.toString());
       } catch (_) {}
       if (found.length >= 40) return found;
@@ -6983,17 +6277,32 @@ function scrapeProductRows(payload, depth = 0) {
   return [];
 }
 
+const SCRAPE_PRODUCT_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+
 async function scrapeProductWithScrapin(url, env) {
   const validated = normalizeScrapeUrl(url);
   if (!validated) return { success: false, error: "Unsupported or invalid scraper URL" };
+  const cacheKey = env?.STORAGE
+    ? `cache/scrape_product_v1/${shortHash(validated.url)}.json`
+    : "";
+  if (cacheKey) {
+    const cached = await r2GetJSON(env, cacheKey, null).catch(() => null);
+    if (cached && cached.payload && cached.payload.success && Date.now() - Number(cached.cached_at || 0) < SCRAPE_PRODUCT_CACHE_TTL_MS) {
+      return { ...cached.payload, cached: true };
+    }
+  }
   const path = validated.provider === "payhip" ? "/payhip/product"
     : validated.provider === "patreon" ? "/patreon/product"
     : validated.provider === "shopify" ? "/shopify/product"
     : validated.provider === "amazon" ? "/amazon/product"
     : "/scrape/json";
-  const payload = await scrapinRequest(env, path, { url: validated.url });
+  const payload = await scrapinRequest(env, path, { url: validated.url }, { timeoutMs: 15000 });
   if (!payload) return { success: false, error: "Scrapin product lookup failed" };
-  return scrapeProductShape(payload, validated.url, validated.provider);
+  const shaped = scrapeProductShape(payload, validated.url, validated.provider);
+  if (cacheKey && shaped.success) {
+    await r2PutJSON(env, cacheKey, { cached_at: Date.now(), payload: shaped }).catch(() => false);
+  }
+  return shaped;
 }
 
 // Link aggregators publish the creator's links only in the page itself, so the page is read
@@ -7019,6 +6328,7 @@ function harvestCreatorLinks(payload, originHost = "") {
     if (!/^https?:\/\//i.test(value)) return;
     let parsed;
     try { parsed = new URL(value); } catch (_) { return; }
+    if (parsed.protocol === "http:") parsed.protocol = "https:";
     if (parsed.protocol !== "https:") return;
     if (origin && parsed.hostname.toLowerCase().replace(/^www\./, "") === origin) return;
     const clean = `${parsed.origin}${parsed.pathname}${parsed.search}`;
@@ -7061,10 +6371,10 @@ const PAYHIP_STORE_LIMITS = {
   // instead of only the first card grid. The caps keep one scan inside a Worker's
   // request budget and stop a pathological store from looping forever.
   MAX_PRODUCTS: 2000,
-  MAX_PAGES: 40,
-  MAX_COLLECTIONS: 12,
-  PAGE_TIMEOUT_MS: 9000,
-  BUDGET_MS: 22000,
+  MAX_PAGES: 12,
+  MAX_COLLECTIONS: 6,
+  PAGE_TIMEOUT_MS: 5000,
+  BUDGET_MS: 10000,
 };
 
 function payhipPagedUrl(baseUrl, page) {
@@ -7118,13 +6428,13 @@ async function listPayhipStoreProducts(storeUrl, env = null) {
   }
 
   await harvest(storeUrl);
-  // The front page carries only the newest cards, so collections fill in the rest.
-  for (const collection of [...collections].slice(0, PAYHIP_STORE_LIMITS.MAX_COLLECTIONS)) {
-    if (products.length >= PAYHIP_STORE_LIMITS.MAX_PRODUCTS || Date.now() > deadline) break;
-    await harvest(`https://payhip.com/collection/${collection}`);
+  // The front page carries only the newest cards, so collections fill in the rest in parallel.
+  const collectionList = [...collections].slice(0, PAYHIP_STORE_LIMITS.MAX_COLLECTIONS);
+  if (collectionList.length && products.length < PAYHIP_STORE_LIMITS.MAX_PRODUCTS && Date.now() <= deadline) {
+    await Promise.all(collectionList.map(collection => harvest(`https://payhip.com/collection/${collection}`)));
   }
   if (products.length) return products;
-  const catalog = await scrapinRequest(env, "/payhip/products", { url: storeUrl, descriptions: "true" });
+  const catalog = await scrapinRequest(env, "/payhip/products", { url: storeUrl, descriptions: "true" }, { timeoutMs: 12000 });
   return scrapeProductRows(catalog).map(item => ({
     title: item.title || item.name || item.product_name || item.product_title || "Product",
     description: item.description || item.product_description || item.summary || item.excerpt || "",
@@ -7147,6 +6457,10 @@ async function scanCreatorLinksWithScrapin(rawUrl, env) {
   }
   let parsed;
   try { parsed = new URL(target); } catch (_) { return { success: false, error: "Invalid profile URL" }; }
+  if (parsed.protocol === "http:") {
+    parsed.protocol = "https:";
+    target = parsed.toString();
+  }
   if (parsed.protocol !== "https:" || parsed.username || parsed.password || (parsed.port && parsed.port !== "443")) return { success: false, error: "Only public HTTPS profile URLs are supported" };
   const profileTarget = socialLinkPlatform(target);
   let creator = null;
@@ -10499,16 +9813,6 @@ function isAdminRequest(request, env, hasMasterKey) {
   return isAdminSession(parseSession(null, request));
 }
 
-// The release pipeline proves itself with FFX_RELEASE_SOURCE_TOKEN, the secret every
-// installer endpoint already accepts, so a backfill run can read the leaks that are still
-// waiting for their app build.
-function isReleasePipelineRequest(request, env) {
-  const expected = String(env.FFX_RELEASE_SOURCE_TOKEN || "").trim();
-  if (!expected) return false;
-  const provided = String(request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
-  return Boolean(provided) && installerSecretMatches(provided, expected);
-}
-
 // The VPS bot proves itself with its own Discord token, exactly like /api/internal/*. The
 // public app key is never accepted here.
 // Tokens proven valid by Discord, so a token that only lives in the VPS environment still
@@ -12829,6 +12133,7 @@ const PRODUCT_CATEGORY_LABELS = {
   "after-effects": "After Effects",
   "premiere-pro": "Premiere Pro",
   photoshop: "Photoshop",
+  "alight-motion": "Alight Motion",
   "video-star": "Video Star",
   "topaz-labs": "Topaz Labs",
   software: "Software",
@@ -12891,8 +12196,7 @@ function isScenepackProduct(product) {
 const FEED_HIDDEN_RESOURCE_TYPES = ["plugin", "audio"];
 function isFeedAnnounceableProduct(product) {
   if (!product || typeof product !== "object") return false;
-  // A preset waiting for its app build is not shared yet.
-  if (product.is_anonymous === true || product.installers_pending === true || isScenepackProduct(product)) return false;
+  if (product.is_anonymous === true || isScenepackProduct(product)) return false;
   const values = [product.type, product.category, product.resource_category]
     .flatMap(value => String(value || "").toLowerCase().split(/[,/]/).map(part => part.trim()));
   return !values.some(value => FEED_HIDDEN_RESOURCE_TYPES.some(type =>
@@ -12926,7 +12230,7 @@ function profileOwnedProducts(catalog, discordId) {
 // Anonymous resources are invisible to visitors and to the owner's public listing;
 // the owner keeps a private count instead.
 function profileVisibleProducts(ownedProducts) {
-  return (ownedProducts || []).filter(product => product && product.is_anonymous !== true && product.installers_pending !== true);
+  return (ownedProducts || []).filter(product => product && product.is_anonymous !== true);
 }
 
 // The same ownership rules as profileOwnedProducts, applied to the whole catalogue
@@ -12934,7 +12238,7 @@ function profileVisibleProducts(ownedProducts) {
 function profileOwnedResourceCounts(catalog) {
   const counts = new Map();
   for (const product of Array.isArray(catalog) ? catalog : []) {
-    if (!isProfileResourceProduct(product) || product.is_anonymous === true || product.installers_pending === true) continue;
+    if (!isProfileResourceProduct(product) || product.is_anonymous === true) continue;
     const creditedId = String(product.credited_uploader_id || "").trim();
     const ownerId = creditedId || String(product.uploader_id || product.author_id || "").trim();
     if (!ownerId) continue;
@@ -14114,6 +13418,9 @@ const PRODUCT_OVERRIDE_FIELDS = new Set([
   "zip_password", "thumbnail", "file_size", "version", "release_date", "links", "type",
   "resource_category", "resource_subcategories", "source_url", "product_url", "banner",
   "origin", "rating", "imdb_rating", "hidden", "sort_order",
+  // The leak console edits the creator and the uploader credit too, not only the copy.
+  "creator_username", "creator_nickname", "creator_avatar", "creator_social_url",
+  "creator_platform", "creator_account_id", "uploader_name", "tags",
 ]);
 let productOverridesMemo = null;
 
@@ -14379,6 +13686,10 @@ async function saveProductOverride(env, productId, rawPatch, options = {}) {
   doc.updated_at = entry.updated_at;
   const saved = await writeProductOverrides(env, doc);
   if (!saved) return { saved: false, entry, version: doc.version };
+  // Every catalogue edit has to reach visitors within the minute. Clients keep the
+  // catalogue in localStorage for fifteen minutes under a key made of this epoch, so an
+  // override that does not move it stays invisible until the cache expires on its own.
+  await invalidateCatalogVersion(env).catch(() => false);
   await appendProductAudit(env, {
     at: entry.updated_at,
     actor: entry.updated_by,
@@ -14399,6 +13710,7 @@ async function clearProductOverride(env, productId, actor) {
   doc.updated_at = new Date().toISOString();
   const saved = await writeProductOverrides(env, doc);
   if (saved) {
+    await invalidateCatalogVersion(env).catch(() => false);
     await appendProductAudit(env, {
       at: doc.updated_at, actor: actor || "master", id: productId, action: "restore", before: previous,
     });
@@ -17898,8 +17210,8 @@ function leakAnnounceButtons(product, notice) {
 // the two buttons.
 const LEAK_ANNOUNCE_FOOTER = "© Zyrex™ Website 2026 · Leak Monitor";
 
-// The pack ships as an installer next to its watermarks and its presets live in the
-// backup prefix, so the count is taken from wherever the presets actually are.
+// The pack is the leak folder itself: presets, project files and media all live under
+// the product prefix, so the count is taken straight from there.
 async function leakPackStats(env, product) {
   const prefix = normalizeR2Prefix(product && product.file_path);
   const bucket = env.STORAGE_PROD || env.STORAGE;
@@ -17912,7 +17224,7 @@ async function leakPackStats(env, product) {
       const listing = await bucket.list({ prefix: candidate, limit: 1000, cursor });
       for (const object of listing.objects || []) {
         if (!isDownloadableR2Object(object, candidate)) continue;
-        // The installer wrapper and the watermark files are not pack contents.
+        // The watermark files are Zyrex notes, not pack contents.
         if (/\.(exe|dmg)$/i.test(object.key)) continue;
         files += 1;
         bytes += Number(object.size) || 0;
@@ -17923,8 +17235,7 @@ async function leakPackStats(env, product) {
     return { files, bytes };
   };
   try {
-    let stats = await countPrefix(`_source_ffx/${prefix}`);
-    if (!stats.files) stats = await countPrefix(prefix);
+    const stats = await countPrefix(prefix);
     if (!stats.files) return { files: 0, size: "" };
     return { files: stats.files, size: formatSizeR2(stats.bytes) };
   } catch (_) {
@@ -18230,9 +17541,13 @@ async function announceProductToDiscord(env, product) {
     // Uploader name & avatar
     let uploaderName = "Zyrex Community";
     let uploaderAvatarUrl = null;
-    const uploaderId = String(product.uploader_id || product.author_id || "").trim();
-    const uploaderAvatar = String(product.uploader_avatar || product.creator_avatar || "").trim();
-    const uploaderNameField = String(product.uploader_name || product.creator_nickname || product.author_name || "").trim();
+    const isAnonUpload = product.is_anonymous === true;
+    const uploaderId = String((isAnonUpload ? "" : (product.uploader_id || product.author_id)) || "").trim();
+    // An anonymous upload has no uploader identity, so it never inherits the creator's photo.
+    const uploaderAvatar = String(isAnonUpload ? "" : (product.uploader_avatar || product.creator_avatar || "")).trim();
+    const uploaderNameField = String(
+      (isAnonUpload ? "Anonymous" : (product.uploader_name || product.creator_nickname || product.author_name)) || ""
+    ).trim();
 
     if (uploaderNameField) uploaderName = uploaderNameField;
     if (uploaderAvatar.startsWith("http")) {
@@ -18319,6 +17634,257 @@ async function announceProductToDiscord(env, product) {
     }
   } catch(e) {
     console.error("announceProductToDiscord failed:", e.message);
+    return false;
+  }
+}
+
+/* ── Zyrex Audios ────────────────────────────────────────────────────────
+   The audios catalogue mirrors one curated TikTok collection. TikTok serves
+   that feed as JSON, so Scrapin fetches it through its Cloudflare bypass
+   first and a direct request is only the fallback. The same Scrapin router
+   resolves watermark-free downloads and audio-only rips, which is why a
+   single API key powers the whole page. */
+const ZYREX_AUDIOS_COLLECTION = Object.freeze({
+  id: "7712493299751258898",
+  owner: "aevmins",
+  slug: "Audios-7712493299751258898",
+  name: "Audios",
+});
+const ZYREX_AUDIOS_CACHE_PREFIX = "cache/audios/collection-v1";
+const ZYREX_AUDIOS_TTL_MS = 10 * 60 * 1000;
+const ZYREX_AUDIOS_PAGE_SIZE = 30;
+// TikTok answers the collection feed with an empty itemList (statusCode 100001)
+// as soon as count goes past 30, so the upstream request is always clamped here.
+const ZYREX_AUDIOS_MAX_PAGE_SIZE = 30;
+const ZYREX_AUDIOS_LOG_WINDOW_MS = 60 * 1000;
+const ZYREX_AUDIOS_LOG_LIMIT = 40;
+const ZYREX_AUDIOS_LOG_DEDUPE_MS = 10 * 60 * 1000;
+const zyrexAudiosLogRate = new Map();
+const zyrexAudiosLogDedupe = new Map();
+
+function zyrexAudiosCollectionEndpoint(cursor, count) {
+  const target = new URL("https://www.tiktok.com/api/collection/item_list/");
+  target.searchParams.set("aid", "1988");
+  target.searchParams.set("collectionId", ZYREX_AUDIOS_COLLECTION.id);
+  target.searchParams.set("count", String(count));
+  target.searchParams.set("cursor", String(cursor));
+  target.searchParams.set("sourceType", "113");
+  return target.toString();
+}
+
+function zyrexAudiosTikTokHeaders() {
+  return {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+    Accept: "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    Referer: `https://www.tiktok.com/@${ZYREX_AUDIOS_COLLECTION.owner}/collection/${ZYREX_AUDIOS_COLLECTION.slug}`,
+  };
+}
+
+function zyrexAudiosText(value, max = 500) {
+  return String(value == null ? "" : value).replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+function zyrexAudiosCount(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? Math.floor(number) : 0;
+}
+
+function zyrexAudiosMediaUrl(value) {
+  const text = String(value == null ? "" : value).trim();
+  return /^https:\/\/[^\s"'<>]+$/i.test(text) ? text : "";
+}
+
+function zyrexAudiosVideoUrl(id, username) {
+  const safeId = String(id || "").replace(/\D+/g, "").slice(0, 25);
+  if (!safeId) return "";
+  const user = String(username || "").replace(/[^A-Za-z0-9._-]/g, "").slice(0, 64) || ZYREX_AUDIOS_COLLECTION.owner;
+  return `https://www.tiktok.com/@${user}/video/${safeId}`;
+}
+
+function zyrexAudiosSafeVideoUrl(raw) {
+  try {
+    const parsed = new URL(String(raw || ""));
+    if (!/^https?:$/.test(parsed.protocol)) return "";
+    if (!/(^|\.)tiktok\.com$/i.test(parsed.hostname)) return "";
+    if (!/^\/(?:@[^/]+\/(?:video|photo)\/\d+|\/?t\/[\w-]+)/i.test(parsed.pathname)) return "";
+    return parsed.toString();
+  } catch (_) {
+    return "";
+  }
+}
+
+function zyrexAudiosNormaliseItem(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const video = raw.video && typeof raw.video === "object" ? raw.video : {};
+  const author = raw.author && typeof raw.author === "object" ? raw.author : {};
+  const music = raw.music && typeof raw.music === "object" ? raw.music : {};
+  const stats = raw.stats && typeof raw.stats === "object" ? raw.stats : {};
+  const id = String(raw.id || video.id || "").replace(/\D+/g, "");
+  if (!/^\d{6,25}$/.test(id)) return null;
+  const username = zyrexAudiosText(author.uniqueId, 64);
+  const description = zyrexAudiosText(raw.desc, 600);
+  const musicTitle = zyrexAudiosText(music.title, 140);
+  const shortTitle = description.length > 96 ? `${description.slice(0, 96).trim()}…` : description;
+  return {
+    id,
+    title: shortTitle || musicTitle || `Audio ${id}`,
+    description,
+    author: {
+      username,
+      nickname: zyrexAudiosText(author.nickname, 80),
+      avatar: zyrexAudiosMediaUrl(author.avatarThumb || author.avatarMedium || author.avatarLarger),
+      verified: author.verified === true,
+    },
+    thumbnail: zyrexAudiosMediaUrl(video.originCover || video.cover || video.dynamicCover),
+    preview: zyrexAudiosMediaUrl(video.dynamicCover || video.cover),
+    duration: zyrexAudiosCount(video.duration),
+    created_at: Number(raw.createTime) > 0 ? new Date(Number(raw.createTime) * 1000).toISOString() : "",
+    stats: {
+      views: zyrexAudiosCount(stats.playCount),
+      likes: zyrexAudiosCount(stats.diggCount),
+      comments: zyrexAudiosCount(stats.commentCount),
+      saves: zyrexAudiosCount(stats.collectCount),
+      shares: zyrexAudiosCount(stats.shareCount),
+    },
+    music: { title: musicTitle, author: zyrexAudiosText(music.authorName, 80) },
+    url: zyrexAudiosVideoUrl(id, username),
+  };
+}
+
+function zyrexAudiosNormalisePayload(payload) {
+  const list = Array.isArray(payload?.itemList) ? payload.itemList
+    : Array.isArray(payload?.items) ? payload.items
+      : Array.isArray(payload?.data) ? payload.data
+        : [];
+  const items = list.map(zyrexAudiosNormaliseItem).filter(Boolean);
+  return {
+    success: true,
+    collection: { id: ZYREX_AUDIOS_COLLECTION.id, owner: ZYREX_AUDIOS_COLLECTION.owner, name: ZYREX_AUDIOS_COLLECTION.name },
+    items,
+    cursor: payload && payload.cursor != null ? String(payload.cursor).slice(0, 24) : "",
+    hasMore: payload?.hasMore === true,
+    count: items.length,
+  };
+}
+
+async function zyrexAudiosFetchCollection(env, cursor, count) {
+  const endpoint = zyrexAudiosCollectionEndpoint(cursor, count);
+  if (String(env?.SCRAPIN_API_KEY || "")) {
+    const text = await scrapinRequest(env, "/scrape", { url: endpoint }, { timeoutMs: 20000, rawText: true }).catch(() => null);
+    if (text) {
+      try {
+        const parsed = JSON.parse(text);
+        // An empty first page is what TikTok answers a blocked datacentre IP
+        // with, so it must not be cached as "this collection is empty".
+        if (Array.isArray(parsed?.itemList) && (parsed.itemList.length || String(cursor) !== "0")) {
+          return { payload: zyrexAudiosNormalisePayload(parsed), source: "scrapin" };
+        }
+      } catch (_) { /* an HTML interstitial means the bypass failed; fall through */ }
+    }
+  }
+  try {
+    const response = await fetch(endpoint, { headers: zyrexAudiosTikTokHeaders(), signal: AbortSignal.timeout(12000) });
+    if (response.ok) {
+      const parsed = await response.json().catch(() => null);
+      if (Array.isArray(parsed?.itemList) && (parsed.itemList.length || String(cursor) !== "0")) {
+        return { payload: zyrexAudiosNormalisePayload(parsed), source: "tiktok" };
+      }
+    }
+  } catch (error) {
+    console.warn("audios_collection_fetch_failed", error?.name || error?.message || String(error));
+  }
+  return null;
+}
+
+async function zyrexAudiosCollection(env, cursor, count, force) {
+  const cacheKey = `${ZYREX_AUDIOS_CACHE_PREFIX}-c${cursor}-n${count}.json`;
+  const cached = await r2GetJSON(env, cacheKey, null);
+  const cachedPayload = cached && cached.payload && Array.isArray(cached.payload.items) ? cached.payload : null;
+  const age = cached ? Date.now() - Number(cached.cached_at || 0) : Infinity;
+  if (cachedPayload && !force && age < ZYREX_AUDIOS_TTL_MS) {
+    return { ...cachedPayload, cached: true, source: cached.source || "cache" };
+  }
+  const upstream = await zyrexAudiosFetchCollection(env, cursor, count);
+  if (upstream) {
+    await r2PutJSON(env, cacheKey, { cached_at: Date.now(), source: upstream.source, payload: upstream.payload });
+    return { ...upstream.payload, cached: false, source: upstream.source };
+  }
+  // A stale copy beats an empty page: the collection changes slowly, so the
+  // visitor keeps browsing while the upstream recovers.
+  if (cachedPayload) return { ...cachedPayload, cached: true, stale: true, source: cached.source || "cache" };
+  return null;
+}
+
+function zyrexAudiosLogAllowed(ip) {
+  const now = Date.now();
+  const key = String(ip || "unknown");
+  const entry = zyrexAudiosLogRate.get(key);
+  if (!entry || entry.reset <= now) {
+    zyrexAudiosLogRate.set(key, { count: 1, reset: now + ZYREX_AUDIOS_LOG_WINDOW_MS });
+    if (zyrexAudiosLogRate.size > 2000) {
+      for (const [candidate, data] of zyrexAudiosLogRate) {
+        if (data.reset <= now) zyrexAudiosLogRate.delete(candidate);
+      }
+    }
+    return true;
+  }
+  entry.count += 1;
+  return entry.count <= ZYREX_AUDIOS_LOG_LIMIT;
+}
+
+async function postAudioEventToDiscord(env, event, request, options = {}) {
+  const token = getSiteLogBotToken(env);
+  if (!token) return false;
+  const kind = event.kind === "download" ? "download" : event.kind === "play" ? "play" : "view";
+  const session = options.session || null;
+  const userId = /^\d{15,25}$/.test(String(session?.userId || "")) ? String(session.userId) : "";
+  const memberName = zyrexAudiosText(session?.displayName || session?.username || "", 80);
+  const ip = String(options.ip || request?.headers.get("cf-connecting-ip") || "").trim();
+  const country = String(request?.cf?.country || "").trim();
+  const title = zyrexAudiosText(event.title || "Zyrex audio", 180);
+  const author = zyrexAudiosText(event.author || "", 80);
+  const videoUrl = zyrexAudiosSafeVideoUrl(event.url) || "";
+  const format = kind === "download" ? zyrexAudiosText(event.format || "video", 20) : "";
+  const cover = zyrexAudiosMediaUrl(event.cover);
+
+  const fields = [
+    discordField("Audio", videoUrl ? `[${title}](${videoUrl})` : title, false),
+    discordField("Creator", author ? `@${author}` : "—", true),
+    discordField("Member", userId ? `<@${userId}>${memberName ? `\n${memberName}` : ""}` : "Guest", true),
+  ];
+  if (format) {
+    fields.push(discordField("Format", format === "audio" ? "Audio only" : format === "watermark" ? "Watermarked video" : "Video without watermark", true));
+  }
+  if (country) fields.push(discordField("Country", zyrexAudiosText(country, 40), true));
+  if (ip) fields.push(discordField("IP", `||\`${zyrexAudiosText(ip, 60)}\`||`, true));
+  fields.push(discordField("When", `<t:${Math.floor(Date.now() / 1000)}:F>`, true));
+
+  const embed = {
+    title: kind === "download" ? "Audio downloaded" : kind === "play" ? "Audio played" : "Audio opened",
+    description: kind === "download"
+      ? "A visitor downloaded an audio without watermark from the Zyrex audios catalogue."
+      : "A visitor opened an audio from the Zyrex audios catalogue.",
+    color: kind === "download" ? 0x22c55e : kind === "play" ? 0x8b5cf6 : 0x3b82f6,
+    timestamp: new Date().toISOString(),
+    fields,
+    footer: { text: "Zyrex Audios" },
+  };
+  if (cover) embed.thumbnail = { url: cover };
+  try {
+    const response = await fetch(`${DISCORD_API}/channels/${SITE_LOG_CHANNEL_ID}/messages`, {
+      method: "POST",
+      headers: { Authorization: `Bot ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ embeds: [embed], allowed_mentions: { parse: [] } }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) {
+      console.error("audios_log_failed", response.status, (await response.text().catch(() => "")).slice(0, 200));
+      return false;
+    }
+    return true;
+  } catch (error) {
+    console.error("audios_log_error", error?.message || String(error));
     return false;
   }
 }
@@ -18428,7 +17994,6 @@ export default {
                                path.startsWith("/api/status") ||
                                path.startsWith("/api/lookup/") ||
                                path.startsWith("/api/products") ||
-                               path.startsWith("/api/installer") ||
                                path.startsWith("/api/comments") ||
                                path.startsWith("/api/notifications") ||
                                path.startsWith("/api/guild/") ||
@@ -18451,6 +18016,7 @@ export default {
                                path.startsWith("/api/search") ||
                                path.startsWith("/api/scenepacks") ||
                                path.startsWith("/api/hlx") ||
+                               path.startsWith("/api/audios") ||
                                path.startsWith("/api/scrape");
 
       const origin = request.headers.get("Origin") || request.headers.get("Referer") || "";
@@ -18825,6 +18391,137 @@ export default {
       }
       const result = await scrapeProductWithScrapin(payUrl, env);
       return json(result, result.success ? 200 : 502);
+    }
+
+    if ((path === "/api/audios/collection" || path === "/api/audios/collection/") && request.method === "GET") {
+      const cursor = String(url.searchParams.get("cursor") || "0").trim();
+      // TikTok uses a numeric offset today, but the value is echoed straight
+      // back into the upstream call, so only URL-safe tokens are accepted.
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(cursor)) {
+        return json({ success: false, error: "Invalid cursor." }, 400, { "Cache-Control": "no-store" });
+      }
+      const requested = Number(url.searchParams.get("count"));
+      const count = Number.isFinite(requested) && requested > 0
+        ? Math.min(Math.floor(requested), ZYREX_AUDIOS_MAX_PAGE_SIZE)
+        : ZYREX_AUDIOS_PAGE_SIZE;
+      const payload = await zyrexAudiosCollection(env, cursor, count, url.searchParams.get("refresh") === "1");
+      if (!payload) {
+        return json({
+          success: false,
+          error: "The audios catalogue is temporarily unavailable.",
+          reason: "upstream_unavailable",
+        }, 502, { "Cache-Control": "no-store" });
+      }
+      return json(payload, 200, { "Cache-Control": payload.stale ? "no-store" : "public, max-age=60" });
+    }
+
+    if (path === "/api/audios/download" && request.method === "GET") {
+      const requestedUrl = zyrexAudiosSafeVideoUrl(url.searchParams.get("url"));
+      const videoId = String(url.searchParams.get("id") || "").replace(/\D+/g, "").slice(0, 25);
+      const author = String(url.searchParams.get("author") || "").replace(/[^A-Za-z0-9._-]/g, "").slice(0, 64);
+      const videoUrl = requestedUrl || (/^\d{6,25}$/.test(videoId) ? zyrexAudiosVideoUrl(videoId, author) : "");
+      if (!videoUrl) {
+        return json({ success: false, error: "A TikTok video link is required." }, 400, { "Cache-Control": "no-store" });
+      }
+      const requestedFormat = String(url.searchParams.get("format") || "video").toLowerCase();
+      const format = ["video", "audio", "watermark"].includes(requestedFormat) ? requestedFormat : "video";
+      const asDownload = url.searchParams.get("download") === "1";
+      const apiKey = String(env?.SCRAPIN_API_KEY || "");
+      if (!apiKey) {
+        return json({ success: false, error: "Downloads are not configured yet. Try again later." }, 503, { "Cache-Control": "no-store" });
+      }
+      const target = new URL("/tiktok/video/download", SCRAPIN_API_URL);
+      target.searchParams.set("url", videoUrl);
+      target.searchParams.set("format", format);
+      target.searchParams.set("fix_speed", "true");
+      const range = request.headers.get("Range");
+      const upstream = await fetch(target.toString(), {
+        headers: {
+          "X-API-Key": apiKey,
+          Accept: "video/mp4,audio/*,*/*",
+          "User-Agent": "ZyrexAudios/1.0",
+          ...(range ? { Range: range } : {}),
+        },
+        signal: AbortSignal.timeout(240000),
+      }).catch((error) => {
+        console.warn("audios_download_error", error?.message || String(error));
+        return null;
+      });
+      if (!upstream) {
+        return json({ success: false, error: "The download service did not answer. Try again." }, 502, { "Cache-Control": "no-store" });
+      }
+      const contentType = String(upstream.headers.get("Content-Type") || "").toLowerCase();
+      if (!upstream.ok || /application\/json|text\/html|text\/plain/.test(contentType)) {
+        const detail = await upstream.text().catch(() => "");
+        console.warn("audios_download_failed", upstream.status, String(detail).replace(/\s+/g, " ").slice(0, 200));
+        return json({
+          success: false,
+          error: upstream.status === 429
+            ? "The download service is busy. Try again in a moment."
+            : "This audio could not be prepared for download. Try again.",
+        }, upstream.status === 429 ? 503 : 502, { "Cache-Control": "no-store" });
+      }
+      const extension = format === "audio" ? "mp3" : "mp4";
+      const extensionTag = format === "watermark" ? "-watermark" : "";
+      const filename = `zyrex-audios-${author || "clip"}-${videoId || "audio"}${extensionTag}.${extension}`;
+      const headers = new Headers();
+      headers.set("Content-Type", contentType || (format === "audio" ? "audio/mpeg" : "video/mp4"));
+      for (const name of ["Content-Length", "Content-Range", "Accept-Ranges", "X-Speed-Correction"]) {
+        const value = upstream.headers.get(name);
+        if (value) headers.set(name, value);
+      }
+      headers.set("Cache-Control", "private, max-age=0, no-store");
+      headers.set("X-Content-Type-Options", "nosniff");
+      headers.set("Content-Disposition", `${asDownload ? "attachment" : "inline"}; filename="${filename}"`);
+      if (ctx?.waitUntil) {
+        ctx.waitUntil(postAudioEventToDiscord(env, {
+          kind: "download",
+          title: url.searchParams.get("title") || "",
+          author,
+          url: videoUrl,
+          cover: url.searchParams.get("cover") || "",
+          format,
+        }, request, { session: parseSession(null, request) }).catch(() => false));
+      }
+      return new Response(upstream.body, { status: upstream.status === 206 ? 206 : 200, headers });
+    }
+
+    if ((path === "/api/audios/log" || path === "/api/audios/log/") && request.method === "POST") {
+      const body = await request.json().catch(() => null);
+      if (!body || typeof body !== "object") {
+        return json({ success: false, error: "Invalid payload." }, 400, { "Cache-Control": "no-store" });
+      }
+      const kind = ["view", "play", "download"].includes(body.event) ? body.event : "";
+      if (!kind) return json({ success: false, error: "Unknown event." }, 400, { "Cache-Control": "no-store" });
+      const ip = String(request.headers.get("cf-connecting-ip") || "").trim();
+      if (!zyrexAudiosLogAllowed(ip)) return json({ success: true, logged: false, throttled: true });
+      const video = body.video && typeof body.video === "object" ? body.video : {};
+      const videoId = String(video.id || "").replace(/\D+/g, "").slice(0, 25);
+      const dedupeKey = `${ip}|${videoId || "unknown"}|${kind}`;
+      // Opening the same audio again in a session is still the same visit, so the
+      // log records it once instead of burying downloads in duplicate views.
+      if (kind === "view") {
+        const seen = zyrexAudiosLogDedupe.get(dedupeKey);
+        if (seen && Date.now() - seen < ZYREX_AUDIOS_LOG_DEDUPE_MS) {
+          return json({ success: true, logged: false, deduped: true });
+        }
+        zyrexAudiosLogDedupe.set(dedupeKey, Date.now());
+        if (zyrexAudiosLogDedupe.size > 4000) {
+          const cutoff = Date.now() - ZYREX_AUDIOS_LOG_DEDUPE_MS;
+          for (const [candidate, seenAt] of zyrexAudiosLogDedupe) {
+            if (seenAt < cutoff) zyrexAudiosLogDedupe.delete(candidate);
+          }
+        }
+      }
+      const logged = await postAudioEventToDiscord(env, {
+        kind,
+        title: video.title,
+        author: video.author,
+        url: video.url,
+        cover: video.cover,
+        format: body.format,
+      }, request, { session: parseSession(null, request) }).catch(() => false);
+      return json({ success: true, logged });
     }
 
     if ((path === "/api/hlx/resolve" || path === "/api/hlx/resolve/") && request.method === "GET") {
@@ -21347,8 +21044,10 @@ export default {
       // that could still hold a hidden uploader identity.
       if (path === "/api/privacy-epoch" && (request.method === "GET" || request.method === "HEAD")) {
         const epoch = await readPrivacyEpoch(env);
+        // Short enough that a founder edit clears the clients' catalogue cache inside the
+        // same minute, long enough that a busy page does not re-read R2 on every view.
         return json({ success: true, epoch }, 200, {
-          "Cache-Control": "public, max-age=30, s-maxage=30",
+          "Cache-Control": "public, max-age=10, s-maxage=15",
         });
       }
 
@@ -22052,12 +21751,14 @@ export default {
           r2Prefix = await resolveProductionPrefix(env, productId, hintPath, productHint);
           
           if (!r2Prefix) {
-            // Fallback: use hint path or product ID directly
-            r2Prefix = normalizeR2Prefix(hintPath || productHint?.file_path || productId);
+            // Fallback: use hint path or product ID directly (preserving trailing spaces if any)
+            const rawFallback = hintPath || productHint?.file_path || productId;
+            r2Prefix = preserveR2Prefix(rawFallback) || normalizeR2Prefix(rawFallback);
           }
         } catch (e) {
           console.error("Storage token prefix search warning:", e.message);
-          r2Prefix = normalizeR2Prefix(url.searchParams.get("file_path") || productId);
+          const rawErrFallback = url.searchParams.get("file_path") || productId;
+          r2Prefix = preserveR2Prefix(rawErrFallback) || normalizeR2Prefix(rawErrFallback);
         }
         
         // The pass is checked again when the download token is validated and used.
@@ -22537,7 +22238,7 @@ export default {
           return json({ success: false, code: "TOKEN_USED", error: "This download link has already been used. Generate a fresh link from the resource page." }, 403);
         }
         
-        const r2Prefix = normalizeR2Prefix(data.file_path);
+        const r2Prefix = preserveR2Prefix(data.file_path) || normalizeR2Prefix(data.file_path);
         const selectedSet = getRequestedFileSet(url) || (Array.isArray(data.selected_files) && data.selected_files.length
           ? new Set(data.selected_files.map(normalizeSelectedName).filter(Boolean))
           : null);
@@ -22591,7 +22292,7 @@ export default {
           // Keep the Worker responsible for authorization and stream the completed archive
           // through it so the browser still receives the same authenticated download route.
           const selectedNames = selectedObjects.map(obj => relativeR2Name(obj.key, r2Prefix)).filter(Boolean);
-          const archiveKey = await archiveCacheKey(data.product_id, r2Prefix, selectedNames).catch(() => "");
+          const archiveKey = await archiveCacheKey(data.product_id, r2Prefix, selectedNames, archiveFingerprint(selectedObjects)).catch(() => "");
           const cached = await readCachedArchive(env, archiveKey);
           const storage = cached
             ? {
@@ -22797,8 +22498,7 @@ export default {
       }
 
       if (path === "/api/admin/production-folders") {
-        const session = parseSession(request.headers.get("Cookie"), request);
-        if (!session || !ADMIN_IDS.includes(session.userId)) return json({ error: "Admin only" }, 403);
+        if (!isAdminRequest(request, env, hasMasterKey)) return json({ error: "Admin only" }, 403);
         try {
           const prodBucket = env.STORAGE_PROD || env.STORAGE;
           const listed = await prodBucket.list({ delimiter: "/" });
@@ -22935,33 +22635,41 @@ export default {
         const productIdForList = url.searchParams.get("product_id") || "";
         if (!listPath && !productIdForList) return json({ success: false, error: "Missing path parameter" }, 400);
         try {
-          let prefix = normalizeR2Prefix(listPath);
+          const productForList = productIdForList ? await dbGetProduct(env, productIdForList).catch(() => null) : null;
+          let prefix = preserveR2Prefix(listPath) || normalizeR2Prefix(listPath);
           if (!prefix && productIdForList) {
-            prefix = await resolveProductionPrefix(env, productIdForList, "", null);
+            prefix = await resolveProductionPrefix(env, productIdForList, "", productForList);
           }
           if (!prefix) return json({ success: true, files: [], prefix: "" });
-          let objects;
+          let objects = [];
           try {
             objects = await r2List(env, prefix, true);  // useProd=true
           } catch (listErr) {
             console.error("r2List failed:", listErr.message);
-            return json({ success: true, files: [], prefix, note: "Storage unavailable" });
           }
           let files = objects.filter(o => isDownloadableR2Object(o, prefix)).map(o => ({
             name: relativeR2Name(o.key, prefix),
             size: o.size,
             size_formatted: formatSizeR2(o.size),
           }));
-          if (files.length === 0 && productIdForList) {
-            const resolvedPrefix = await resolveProductionPrefix(env, productIdForList, prefix, null);
-            if (resolvedPrefix && resolvedPrefix !== prefix) {
+          if (files.length === 0) {
+            const resolvedPrefix = await resolveProductionPrefix(env, productIdForList, listPath || prefix, productForList);
+            if (resolvedPrefix) {
               prefix = resolvedPrefix;
-              const resolvedObjects = await r2List(env, prefix, true);
+              let resolvedObjects = await r2List(env, prefix, true).catch(() => []);
               files = resolvedObjects.filter(o => isDownloadableR2Object(o, prefix)).map(o => ({
                 name: relativeR2Name(o.key, prefix),
                 size: o.size,
                 size_formatted: formatSizeR2(o.size),
               }));
+              if (files.length === 0 && env.STORAGE) {
+                resolvedObjects = await r2List(env, prefix, false).catch(() => []);
+                files = resolvedObjects.filter(o => isDownloadableR2Object(o, prefix)).map(o => ({
+                  name: relativeR2Name(o.key, prefix),
+                  size: o.size,
+                  size_formatted: formatSizeR2(o.size),
+                }));
+              }
             }
           }
           return json({ success: true, files, prefix });
@@ -23031,6 +22739,16 @@ export default {
           });
           if (fileApiResp.ok) {
             const result = await fileApiResp.json();
+            // The brand has to be inside the presets, not only on their names, so every
+            // .ffx the transfer just wrote is credited before the upload is reported done.
+            const destPrefix = normalizeR2Prefix(result && (result.file_path || result.prefix))
+              || normalizeR2Prefix(`${body.destination_editor}/${body.source_resource}/`);
+            if (destPrefix) {
+              result.zyrex_credit = await creditLeakFfx(env, destPrefix).catch(error => {
+                console.error("FFX credit failed during transfer:", destPrefix, error?.message || String(error));
+                return { credited: 0, skipped: 0, files: [] };
+              });
+            }
             return json(result);
           }
         } catch (fileApiErr) {
@@ -23132,17 +22850,127 @@ export default {
           }
           
           const filePath = dstPrefix;
+          // Crediting happens after the copy so the presets are already where the
+          // downloads read them from.
+          const credit = await creditLeakFfx(env, filePath).catch(error => {
+            console.error("FFX credit failed during transfer:", filePath, error?.message || String(error));
+            return { credited: 0, skipped: 0, files: [] };
+          });
           return json({
             success: true,
-            message: `Transferred ${copied} files, ${wmCount} watermarks. Cloud freed.`,
+            message: `Transferred ${copied} files, ${wmCount} watermarks, credited ${credit.credited} presets. Cloud freed.`,
             file_path: filePath,
             files_copied: copied,
             watermarks_injected: wmCount,
+            zyrex_credit: credit,
           });
         } catch (e) {
           console.error("Storage transfer error:", e.message);
           return json({ success: false, error: "Transfer error: " + e.message }, 500);
         }
+      }
+
+      // Cheap access probe for the founder console: it says who the request proves itself
+      // as without loading the catalogue.
+      if (path === "/api/admin/whoami" && request.method === "GET") {
+        if (!isAdminRequest(request, env, hasMasterKey)) {
+          return json({ success: false, error: "Unauthorized" }, 403, { "Cache-Control": "no-store" });
+        }
+        const session = parseSession(null, request);
+        return json({
+          success: true,
+          via: hasMasterKey ? "master_key" : "session",
+          user_id: (session && session.userId) || "",
+          username: (session && (session.displayName || session.username)) || (hasMasterKey ? "master key" : ""),
+        }, 200, { "Cache-Control": "no-store" });
+      }
+
+      // Founder panel: every leak in one list, including the ones hidden or deleted by an
+      // override, plus the storage view and the bulk actions behind it.
+      if (path === "/api/admin/leaks" && request.method === "GET") {
+        if (!isAdminRequest(request, env, hasMasterKey)) {
+          return json({ success: false, error: "Unauthorized" }, 403, { "Cache-Control": "no-store" });
+        }
+        const leaks = await leakPanelRows(env);
+        const stats = {
+          total: leaks.length,
+          live: leaks.filter(item => item.status === "live").length,
+          hidden: leaks.filter(item => item.status === "hidden").length,
+          deleted: leaks.filter(item => item.status === "deleted").length,
+          downloads: leaks.reduce((sum, item) => sum + (Number(item.downloads) || 0), 0),
+          without_files: leaks.filter(item => !item.file_path).length,
+        };
+        return json({ success: true, stats, leaks }, 200, { "Cache-Control": "no-store" });
+      }
+
+      if (path === "/api/admin/leaks/files" && request.method === "GET") {
+        if (!isAdminRequest(request, env, hasMasterKey)) {
+          return json({ success: false, error: "Unauthorized" }, 403, { "Cache-Control": "no-store" });
+        }
+        const id = String(url.searchParams.get("id") || "").trim();
+        if (!id) return json({ success: false, error: "Leak id is required." }, 400, { "Cache-Control": "no-store" });
+        const product = await dbGetProduct(env, id).catch(() => null);
+        if (!product) return json({ success: false, error: "Leak not found." }, 404, { "Cache-Control": "no-store" });
+        const report = await leakFolderReport(env, product);
+        return json({ success: true, leak: leakPanelRow(product, null), ...report }, 200, { "Cache-Control": "no-store" });
+      }
+
+      if (path === "/api/admin/leaks/bulk" && request.method === "POST") {
+        if (!isAdminRequest(request, env, hasMasterKey)) {
+          return json({ success: false, error: "Unauthorized" }, 403, { "Cache-Control": "no-store" });
+        }
+        let body = {};
+        try { body = await request.json(); } catch (_) {}
+        const actor = (parseSession(null, request) || {}).userId || "master";
+        const result = await handleLeakBulk(env, request, body || {}, actor);
+        if (!result.success) {
+          return json({ success: false, error: result.error }, result.status || 400, { "Cache-Control": "no-store" });
+        }
+        return json(result, 200, { "Cache-Control": "no-store" });
+      }
+
+      // The installer app is gone, so a leak folder has to hold the files a member
+      // downloads: the presets that used to be relocated into the build backup come back,
+      // the app binaries go away, and every preset is credited with the Zyrex brand.
+      // Staff run this over the whole catalogue once; `id` rebuilds a single leak.
+      if (path === "/api/admin/leaks/maintenance" && request.method === "POST") {
+        if (!isAdminRequest(request, env, hasMasterKey)) {
+          return json({ success: false, error: "Unauthorized" }, 403, { "Cache-Control": "no-store" });
+        }
+        let body = {};
+        try { body = await request.json(); } catch (_) {}
+        const wantedId = String(body.id || url.searchParams.get("id") || "").trim();
+        const limit = Math.max(1, Math.min(25, Number.parseInt(body.limit ?? url.searchParams.get("limit") ?? "5", 10) || 5));
+        const offset = Math.max(0, Number.parseInt(body.offset ?? url.searchParams.get("offset") ?? "0", 10) || 0);
+        const dryRun = body.dry_run === true || url.searchParams.get("dry_run") === "1";
+        // Leaks already migrated are skipped so a batch run always makes progress; `force`
+        // re-runs them, which is how app release folders left behind by an older pass go.
+        const force = body.force === true || url.searchParams.get("force") === "1";
+        let products = [];
+        try { products = await dbGetProducts(env); } catch (error) {
+          return json({ success: false, error: "Could not read the catalogue" }, 503, { "Cache-Control": "no-store" });
+        }
+        const candidates = (Array.isArray(products) ? products : [])
+          .filter(product => product && product.file_path)
+          .filter(product => (wantedId ? String(product.id) === wantedId : isPresetLeakProduct(product) && (force || !product.app_removed_at)))
+          .sort((a, b) => String(a.created_at || "").localeCompare(String(b.created_at || "")));
+        const batch = candidates.slice(offset, offset + limit);
+        const results = [];
+        for (const product of batch) {
+          const summary = await maintainLeakFolder(env, product, { dryRun }).catch(error => ({
+            id: String(product.id || ""),
+            error: error?.message || String(error),
+          }));
+          results.push(summary);
+        }
+        return json({
+          success: true,
+          dry_run: dryRun,
+          total: candidates.length,
+          offset,
+          next_offset: offset + batch.length < candidates.length ? offset + batch.length : null,
+          results,
+        }, 200, { "Cache-Control": "no-store" });
       }
 
       if (path === "/api/publish" && request.method === "POST") {
@@ -25055,21 +24883,11 @@ export default {
           if (id) {
             const product = normalized.find(item => String(item.id) === id);
             if (!product) return json({ error: "Product not found" }, 404, { "Cache-Control": "public, max-age=5" });
-            // Opening the page after the build finished also releases the deferred share.
-            if (product.installers_pending === true) {
-              const announceTask = announcePendingLeak(env, id);
-              if (ctx?.waitUntil) ctx.waitUntil(announceTask); else announceTask.catch(() => {});
-            }
             return json(product, 200, { "Cache-Control": "public, max-age=5, s-maxage=10, stale-while-revalidate=30" });
           }
 
           const type = String(url.searchParams.get("type") || "").toLowerCase();
-          // A leak waiting for its app build stays out of the catalogue until it is shared.
-          // Staff tooling that has to see the whole catalogue asks for the pending ones.
-          const includePending = url.searchParams.get("include_pending") === "1"
-            && (canSeeDownloadData || isReleasePipelineRequest(request, env));
           const products = normalized.filter(item => !type || String(item.type || "").toLowerCase() === type)
-            .filter(item => includePending || item.installers_pending !== true)
             .sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
           if (url.searchParams.has("chunk") || url.searchParams.has("page")) {
             const page = Math.max(1, Number.parseInt(url.searchParams.get("chunk") || url.searchParams.get("page") || "1", 10) || 1);
@@ -25166,7 +24984,7 @@ export default {
       // /api/resource-stats — compute from R2 products
       if (path === "/api/resource-stats") {
         try {
-          const products = (await dbGetProducts(env)).filter(product => !isScenepackProduct(product) && product.installers_pending !== true);
+          const products = (await dbGetProducts(env)).filter(product => !isScenepackProduct(product));
           const dlData = await dbGetDownloadCounts(env);
           const counts = dlData?.counts || {};
           const total_downloads = Object.values(counts).reduce((s, v) => s + (Number(v) || 0), 0);
@@ -25255,7 +25073,7 @@ export default {
           if (response.ok) {
             const payload = await response.json();
             if (payload?.success && Array.isArray(payload.notifications)) {
-              const notifications = filterAccountNotifications(mergeFeedNotifications(await filterPendingProductNotifications(env, normalizeProductNotifications(payload.notifications)), feedItems), accountNotificationPrefs, followNotificationPrefs);
+              const notifications = filterAccountNotifications(mergeFeedNotifications(normalizeProductNotifications(payload.notifications), feedItems), accountNotificationPrefs, followNotificationPrefs);
               return json({ ...payload, notifications: decorateNotifications(notifications), read_ids: [...readIds], dismissed_ids: [...dismissedIds] }, 200, { "Cache-Control": "no-store, private" });
             }
             console.error("Bot notifications API returned an invalid payload");
@@ -25299,7 +25117,7 @@ export default {
 
           try {
             const products = await dbReadProductCatalog(env);
-            for (const product of products.filter(item => item?.id && !isScenepackProduct(item) && item.installers_pending !== true).slice(0, 8)) {
+            for (const product of products.filter(item => item?.id && !isScenepackProduct(item)).slice(0, 8)) {
               const type = String(product.type || "").toLowerCase();
               let category = "resource";
               let link = `/leak?id=${encodeURIComponent(product.id)}`;
@@ -25350,7 +25168,7 @@ export default {
             uniqueNotifications.push(notification);
             if (uniqueNotifications.length === 20) break;
           }
-          const fallbackNotifications = filterAccountNotifications(mergeFeedNotifications(await filterPendingProductNotifications(env, normalizeProductNotifications(uniqueNotifications)), feedItems), accountNotificationPrefs, followNotificationPrefs);
+          const fallbackNotifications = filterAccountNotifications(mergeFeedNotifications(normalizeProductNotifications(uniqueNotifications), feedItems), accountNotificationPrefs, followNotificationPrefs);
           return json({ success: true, notifications: decorateNotifications(fallbackNotifications), read_ids: [...readIds], dismissed_ids: [...dismissedIds], source: "r2-fallback" }, 200, {
             "Cache-Control": "no-store, private",
           });
@@ -26271,28 +26089,6 @@ export default {
         return json({ success: result.ok === true, ...result }, result.ok ? 200 : 503, { "Cache-Control": "no-store" });
       }
 
-      if (path === "/api/installer/ffx-source" && request.method === "GET") {
-        return handleInstallerFfxSource(request, url, env);
-      }
-
-      if (path === "/api/installer/publish" && request.method === "POST") return handleInstallerPublish(request, url, env);
-      if (path === "/api/installer/migrate" && request.method === "POST") return handleInstallerMigrate(request, url, env);
-      if (path === "/api/installer/relocate-source" && request.method === "POST") return handleInstallerRelocateSource(request, url, env);
-      if (path === "/api/installer/status" && request.method === "GET") return handleInstallerStatus(url, env);
-      if (path === "/api/installer/version" && request.method === "GET") return handleInstallerVersion(request, url, env);
-      if (path === "/api/installer/update" && request.method === "GET") return handleInstallerUpdate(request, url, env);
-      if (path === "/api/installer/reconcile" && request.method === "POST") return handleInstallerReconcile(request, url, env);
-      if (path === "/api/installer/log" && request.method === "POST") return handleInstallerLog(request, env);
-      if (path === "/api/installer/logs" && request.method === "GET") return handleInstallerLogs(request, url, env, hasMasterKey);
-      if (path === "/api/installer/download" && request.method === "GET") return handleInstallerDownload(request, url, env);
-      if (path === "/api/installer/auth/start" && request.method === "POST") return handleInstallerAuthStart(request, env, url);
-      if (path === "/api/installer/auth/complete" && request.method === "GET") return handleInstallerAuthComplete(request, env, url);
-      if (path === "/api/installer/auth/poll" && request.method === "GET") return handleInstallerAuthPoll(url, env);
-      if (path === "/api/installer/build-key" && request.method === "POST") return handleInstallerBuildKey(request, env);
-      if (path === "/api/installer/payload-key" && request.method === "GET") return handleInstallerKey(request, url, env);
-      if (path === "/api/installer/access" && request.method === "GET") return handleInstallerAccess(request, url, env);
-      if (path === "/api/installer/trace" && request.method === "POST") return handleInstallerTrace(request, url, env);
-
       if (path.startsWith("/api/guild/") || path.startsWith("/api/lookup/") ||
                                path.startsWith("/api/admin/") || path.startsWith("/api/cloud/") || path.startsWith("/api/downloads/") || path.startsWith("/api/hlx/") || path.startsWith("/api/verify") || path.startsWith("/api/sftpgo/") || path.startsWith("/api/search/") || path === "/api/resource-stats" || path === "/api/discord-user" || path === "/api/check-uploader" || path === "/api/team" || path === "/api/products/submit") {
         const session = parseSession(request.headers.get("Cookie"), request);
@@ -26499,12 +26295,8 @@ export default {
             type: String(submitData.type || "resource").trim().toLowerCase(),
             created_at: submitData.created_at || now,
           };
-          // Every new preset leak is held back from the catalogue and the announcement until
-          // both app downloads exist. The source check only decides when the build can be
-          // queued; visibility is never granted before the installer is published.
-          const installerEligible = String(product.type).toLowerCase() === "preset"
-            && presetInstallerPipelineReady(env);
-          if (installerEligible) product.installers_pending = true;
+          // Every leak is shared the moment it is saved: there is no build step between
+          // publishing and the catalogue any more.
 
           // The submitter is known here even though the public record hides them,
           // so this is the one place that can still answer "who uploaded this?".
@@ -26548,28 +26340,19 @@ export default {
               console.error("Product request completion failed:", error?.message || String(error));
             });
             if (ctx?.waitUntil) ctx.waitUntil(completionTask);
-            if (installerEligible) {
-              // Queue the app build first; announcePendingLeak shares the leak once both
-              // installers are in the leak folder. A dispatch that fails or finds no source
-              // leaves the leak pending on purpose, so the sweep retries it instead of the
-              // leak going live without an app download.
-              const installerTask = queuePresetInstallerBuild(env, savedProduct).then(dispatched => {
-                if (!dispatched) console.warn("Preset installer dispatch deferred to the sweep:", productId);
-                return dispatched;
-              }).catch(error => {
-                console.error("Preset installer release dispatch failed:", error?.message || String(error));
-                return false;
-              });
-              if (ctx?.waitUntil) ctx.waitUntil(installerTask);
-              else installerTask.catch(() => {});
-            } else {
-              // Announce to Discord asynchronously
-              const announceTask = announceProductToDiscord(env, savedProduct).catch(error => {
-                console.error("Discord product announcement failed:", error?.message || String(error));
-              });
-              if (ctx?.waitUntil) ctx.waitUntil(announceTask);
-              else announceTask.catch(() => {});
-            }
+            // The presets of a newly published leak carry the Zyrex credit from here on,
+            // whichever path put the files in storage.
+            const creditTask = creditLeakFfx(env, product.file_path, { maxFiles: 100 }).catch(error => {
+              console.error("FFX credit failed after publish:", productId, error?.message || String(error));
+            });
+            if (ctx?.waitUntil) ctx.waitUntil(creditTask);
+            else creditTask.catch(() => {});
+            // Announce to Discord asynchronously
+            const announceTask = announceProductToDiscord(env, savedProduct).catch(error => {
+              console.error("Discord product announcement failed:", error?.message || String(error));
+            });
+            if (ctx?.waitUntil) ctx.waitUntil(announceTask);
+            else announceTask.catch(() => {});
             return json({ success: true, id: productId, product: savedProduct }, 201);
           } catch (error) {
             console.error("Storage product submission failed:", error?.message || String(error));
@@ -28450,12 +28233,6 @@ export default {
   // Cron: finishes role assignments that Discord rejected while the member was verifying.
   async scheduled(event, env, ctx) {
     try {
-      const removed = await cleanupInstallerAuthRecords(env);
-      if (removed) console.log("expired installer auth records cleaned:", removed);
-    } catch (error) {
-      console.error("installer auth cleanup failed:", error?.message || String(error));
-    }
-    try {
       const result = await processVerifyQueue(env, 25);
       if (result.processed) console.log("verify role queue:", JSON.stringify(result));
     } catch (error) {
@@ -28468,10 +28245,12 @@ export default {
       console.error("discord invite watch failed:", error?.message || String(error));
     }
     try {
-      const sweep = await sweepMissingInstallers(env);
-      if (sweep.queued) console.log("installer sweep:", JSON.stringify(sweep));
+      const migration = await sweepRetiredAppLeaks(env);
+      if (migration && !migration.skipped && !migration.done) {
+        console.log("retired leak app migration:", JSON.stringify(migration));
+      }
     } catch (error) {
-      console.error("installer sweep failed:", error?.message || String(error));
+      console.error("retired leak app migration failed:", error?.message || String(error));
     }
   },
 };

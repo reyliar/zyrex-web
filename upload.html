@@ -6,7 +6,7 @@
     <meta name="description" content="Upload a leak, preset or plugin to the catalogue.">
     <title>Creator Studio — Zyrex</title>
     <link rel="icon" type="image/png" href="/assets/content.png">
-    <link rel="stylesheet" href="css/style.css?v=92">
+    <link rel="stylesheet" href="css/style.css?v=115">
     <link rel="stylesheet" href="css/scenepacks-studio.css?v=7">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
     <link rel="stylesheet" href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,600,700,800,900&amp;display=swap">
@@ -546,6 +546,30 @@
             -webkit-mask-image: url('/assets/brand-logos/topaz-badge.svg');
             mask-image: url('/assets/brand-logos/topaz-badge.svg');
         }
+        .cat-icon-ae {
+            -webkit-mask-image: url('/assets/brand-logos/after-effects.svg');
+            mask-image: url('/assets/brand-logos/after-effects.svg');
+        }
+        .cat-icon-pr {
+            -webkit-mask-image: url('/assets/brand-logos/premiere-pro.svg');
+            mask-image: url('/assets/brand-logos/premiere-pro.svg');
+        }
+        .cat-icon-ps {
+            -webkit-mask-image: url('/assets/brand-logos/photoshop.svg');
+            mask-image: url('/assets/brand-logos/photoshop.svg');
+        }
+        .cat-icon-vs {
+            -webkit-mask-image: url('/assets/brand-logos/video-star.svg');
+            mask-image: url('/assets/brand-logos/video-star.svg');
+        }
+        .cat-icon-others {
+            -webkit-mask-image: url('/assets/brand-logos/others.svg');
+            mask-image: url('/assets/brand-logos/others.svg');
+        }
+        .cat-icon-alight {
+            -webkit-mask-image: url('/assets/brand-logos/alight-motion.svg');
+            mask-image: url('/assets/brand-logos/alight-motion.svg');
+        }
 
         .preview-sticky {
             position: sticky; top: 40px;
@@ -572,6 +596,7 @@
         .lc-media i { font-size: 2.2rem; color: var(--cherry); opacity: 0.15; }
         .lc-badge {
             position: absolute; top: 12px; left: 12px;
+            display: inline-flex; align-items: center; gap: 4px;
             font-size: 0.6rem; font-weight: 700; text-transform: uppercase;
             background: rgba(var(--zr-rgb-230-21-54, 230, 21, 54), 0.12); color: var(--cherry-light);
             border: 1px solid rgba(var(--zr-rgb-230-21-54, 230, 21, 54), 0.2); padding: 3px 8px; border-radius: 4px;
@@ -632,18 +657,39 @@
             display: flex; flex-direction: column; gap: 8px; min-height: 80px; justify-content: center;
         }
         .res-card {
-            display: flex; align-items: center; justify-content: space-between; padding: 14px 18px;
+            position: relative; display: flex; align-items: center; justify-content: space-between; padding: 14px 18px;
             background: rgba(var(--zr-rgb-230-21-54, 230, 21, 54), 0.02); border: 1px solid var(--border); border-radius: var(--radius-md);
-            cursor: pointer; transition: var(--transition);
+            cursor: pointer; transition: var(--transition); outline: none;
         }
-        .res-card:hover { border-color: var(--border-hover); background: rgba(var(--zr-rgb-230-21-54, 230, 21, 54), 0.04); }
-        .res-card.selected { border-color: var(--cherry-light); background: rgba(var(--zr-rgb-230-21-54, 230, 21, 54), 0.08); }
+        .res-card:hover,
+        .res-card:focus-visible {
+            border-color: var(--border-hover); background: rgba(var(--zr-rgb-230-21-54, 230, 21, 54), 0.075);
+            box-shadow: 0 10px 24px -18px rgba(var(--zr-rgb-255-43-82, 255, 43, 82), 0.9);
+            transform: translateY(-1px);
+        }
+        .res-card:hover .rc-icon,
+        .res-card:focus-visible .rc-icon { background: rgba(var(--zr-rgb-230-21-54, 230, 21, 54), 0.22); }
+        .res-card:active { transform: translateY(0) scale(0.995); }
+        .res-card.selected {
+            border-color: var(--cherry-light); background: rgba(var(--zr-rgb-230-21-54, 230, 21, 54), 0.13);
+            box-shadow: 0 0 0 1px var(--cherry-light), 0 12px 28px -14px rgba(var(--zr-rgb-255-43-82, 255, 43, 82), 0.75);
+            transform: none;
+        }
+        .res-card.selected::before {
+            content: ''; position: absolute; left: 0; top: 12px; bottom: 12px; width: 3px;
+            border-radius: 0 3px 3px 0; background: var(--cherry-light);
+        }
+        .res-card.selected .rc-icon { background: var(--cherry-light); color: #0b0c12; }
+        .res-card.selected .rc-info strong { color: var(--cherry-light); }
+        .res-card .rc-check { display: none; margin-left: 12px; width: 22px; height: 22px; flex: 0 0 22px; border-radius: 50%; background: var(--cherry-light); color: #0b0c12; font-size: 0.7rem; align-items: center; justify-content: center; }
+        .res-card.selected .rc-check { display: flex; }
+        .res-card.selected > .fa-chevron-right { display: none; }
         .res-card .rc-icon {
             width: 38px; height: 38px; border-radius: 10px; background: rgba(var(--zr-rgb-230-21-54, 230, 21, 54), 0.1);
-            display: flex; align-items: center; justify-content: center; color: var(--cherry-light);
+            display: flex; align-items: center; justify-content: center; color: var(--cherry-light); transition: var(--transition);
         }
         .res-card .rc-info { flex: 1; margin-left: 14px; }
-        .res-card .rc-info strong { display: block; font-size: 0.82rem; color: #fff; }
+        .res-card .rc-info strong { display: block; font-size: 0.82rem; color: #fff; transition: var(--transition); }
         .res-card .rc-info span { font-size: 0.72rem; color: var(--muted); }
 
         .transfer-path { font-size: 0.8rem; color: var(--text); margin-bottom: 12px; }
@@ -1376,7 +1422,8 @@
             background: rgba(var(--zr-rgb-255-43-82, 255, 43, 82), 0.1);
         }
     </style>
-    <link rel="stylesheet" href="/css/glass.css?v=67">
+    <link rel="stylesheet" href="/css/glass.css?v=115">
+    <link rel="stylesheet" href="/css/helix.css?v=5">
     <link rel="stylesheet" href="/css/atmosphere.css?v=7">
     <link rel="preconnect" href="https://api.fontshare.com" crossorigin>
     <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin>
@@ -1402,7 +1449,7 @@
                 <li><a href="/feed">Feed</a></li>
                 <li><a href="/plugins">Plugins</a></li>
                 <li><a href="/requests">Requests</a></li>
-                <li><a href="/audio">Audios</a></li>
+                <li><a href="/audios">Audios</a></li>
                 
             </ul>
             <div class="nav-actions">
@@ -1496,9 +1543,6 @@
                     <div class="menu-title">Publish Portals</div>
                     <li class="menu-item active">
                         <a href="/upload"><i class="fas fa-layer-group"></i> <span>Leak Uploader</span></a>
-                    </li>
-                    <li class="menu-item" id="sidebarAudio">
-                        <a href="/upload-audio"><i class="fas fa-music"></i> <span>Audio Uploader</span></a>
                     </li>
                     <li class="menu-item" id="sidebarScenepacks" style="display:none">
                         <a href="#scenepack-studio" onclick="ScenepackStudio.open(event)"><i class="fas fa-film"></i> <span>Scenepack Studio</span></a>
@@ -1652,6 +1696,7 @@
                                     <option value="after-effects">After Effects</option>
                                     <option value="premiere-pro">Premiere Pro</option>
                                     <option value="photoshop">Photoshop</option>
+                                    <option value="alight-motion">Alight Motion</option>
                                     <option value="video-star">Video Star</option>
                                     <option value="topaz-labs">Topaz Labs</option>
                                     <option value="others">Others</option>
@@ -1806,7 +1851,7 @@
                             <button class="btn btn-ghost btn-sm" onclick="scanCloud()"><i class="fas fa-arrows-rotate"></i> Refresh Cloud</button>
                         </div>
                         <p>Select the folder containing your upload files.</p>
-                        <div class="res-list" id="resList">
+                        <div class="res-list" id="resList" role="listbox" aria-label="Cloud uploads">
                             <div class="empty" style="text-align:center;padding:24px;color:var(--muted);"><i class="fas fa-spinner fa-spin"></i> Scanning cloud...</div>
                         </div>
                     </div>
@@ -2090,10 +2135,10 @@
                     return;
                 }
                 
-                // Check the resource and audio uploader roles
+                // Leak and scenepack are the only portals in the studio now, so the
+                // uploader needs the preset role; audio lives on its own page.
                 const roles=[
-                    {id:'1519624224476762122',label:'Preset Uploader'},
-                    {id:'1522976282688880720',label:'Audio Uploader'}
+                    {id:'1519624224476762122',label:'Preset Uploader'}
                 ];
                 const checks=await Promise.all(roles.map(role=>fetch('/api/guild/check-role?userId='+u.id+'&roleId='+role.id,{credentials:'include'}).then(resp=>resp.json()).then(d=>d.has_role).catch(()=>false)));
                 const hasAny=checks.some(c=>c);
@@ -2102,10 +2147,6 @@
                     return;
                 }
                 
-                // Update sidebar items
-                if(!checks[1]){
-                    document.getElementById('sidebarAudio').innerHTML = '<span class="locked-item"><i class="fas fa-lock"></i> <span>Audio Uploader</span> <span class="lock-badge">Locked</span></span>';
-                }
                 if(!checks[0]){
                     showLockScreen('No Preset Uploader Access', 'You do not have the <strong>Preset Uploader</strong> role on Discord yet. Claim it to unlock preset packaging.');
                 }
@@ -2784,20 +2825,25 @@
                 }
             }
 
-            enrichWizardProductCards();
+            enrichWizardProductCards(pageItems.map(function(p) { return p._origIdx; }));
         }
 
-        async function enrichWizardProductCards() {
+        async function enrichWizardProductCards(visibleIndices) {
             if (!window.scannedProducts || !window.scannedProducts.length) return;
             var prods = window.scannedProducts;
-            for (var idx = 0; idx < prods.length; idx++) {
+            var indices = Array.isArray(visibleIndices) && visibleIndices.length
+                ? visibleIndices
+                : prods.slice(0, 6).map(function(_, i) { return i; });
+            var tasks = indices.map(async function(idx) {
                 var prod = prods[idx];
+                if (!prod || !prod.url) return;
                 if (!prod.title || prod.title === 'Product' || prod.title === 'Patreon Post' || prod.title.indexOf('Post #') === 0 || !prod.image) {
                     try {
                         var r = await fetch('/api/scrape?url=' + encodeURIComponent(prod.url));
                         var data = await r.json();
                         if (data && data.success) {
                             if (data.title) prod.title = data.title;
+                            if (data.description && !prod.description) prod.description = data.description;
                             if (data.image || (data.thumbnails && data.thumbnails[0])) prod.image = data.image || data.thumbnails[0];
                             if (data.price) prod.price = data.price;
                             
@@ -2834,7 +2880,8 @@
                         }
                     } catch(e) {}
                 }
-            }
+            });
+            await Promise.all(tasks);
         }
 
         async function confirmDirectProductLink() {
@@ -2930,12 +2977,17 @@
             var n=(document.getElementById('productName')||{}).value||'Untitled';n=n.trim()||'Untitled';
             var d=(document.getElementById('productDesc')||{}).value||'No description';d=d.trim()||'No description';
             var cat=((document.getElementById('productCategory')||{}).value||'others');
-            var labels={'after-effects':'After Effects','premiere-pro':'Premiere Pro','photoshop':'Photoshop','video-star':'Video Star','topaz-labs':'Topaz Labs','others':'Others'};
+            var labels={'after-effects':'After Effects','premiere-pro':'Premiere Pro','photoshop':'Photoshop','alight-motion':'Alight Motion','video-star':'Video Star','topaz-labs':'Topaz Labs','others':'Others'};
             var cn=(document.getElementById('creatorName')||{}).value||'Zyrex';
             var av=(document.getElementById('creatorAvatar')||{}).value;
             var lcTitle=document.getElementById('lcTitle');if(lcTitle)lcTitle.textContent=n;
             var lcDesc=document.getElementById('lcDesc');if(lcDesc)lcDesc.textContent=d.length>60?d.slice(0,60)+'...':d;
-            var lcCatBadge=document.getElementById('lcCatBadge');if(lcCatBadge)lcCatBadge.textContent=labels[cat]||'Others';
+            var lcCatBadge=document.getElementById('lcCatBadge');
+            if(lcCatBadge){
+                var catIconClass={'after-effects':'cat-icon-ae','premiere-pro':'cat-icon-pr','photoshop':'cat-icon-ps','alight-motion':'cat-icon-alight','video-star':'cat-icon-vs','topaz-labs':'cat-icon-topaz','others':'cat-icon-others'}[cat];
+                var catIconHtml=catIconClass?'<span class="cat-svg-icon '+catIconClass+'"></span>':'';
+                lcCatBadge.innerHTML=catIconHtml+(labels[cat]||'Others');
+            }
             var lcName=document.getElementById('lcName');if(lcName)lcName.textContent=cn;
             var avEl=document.getElementById('lcAv');
             if(avEl){
@@ -2992,7 +3044,7 @@
                 if(d&&d.success&&d.resources&&d.resources.length){
                     cloudOk=true;
                     cloudFiles=d.resources;
-                    list.innerHTML=d.resources.map((res,i)=>'<div class="res-card'+(selRes===i?' selected':'')+'" onclick="selectResource('+i+')"><div class="rc-icon"><i class="fas fa-folder"></i></div><div class="rc-info"><strong>'+res.editor+' / '+res.resource+'</strong><span>'+(res.files||[]).length+' files</span></div><i class="fas fa-chevron-right" style="color:var(--muted)"></i></div>').join('')
+                    list.innerHTML=d.resources.map((res,i)=>'<div class="res-card'+(selRes===i?' selected':'')+'" role="option" aria-selected="'+(selRes===i?'true':'false')+'" tabindex="0" onclick="selectResource('+i+')" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();selectResource('+i+')}"><div class="rc-icon"><i class="fas fa-folder"></i></div><div class="rc-info"><strong>'+res.editor+' / '+res.resource+'</strong><span>'+(res.files||[]).length+' files</span></div><span class="rc-check"><i class="fas fa-check"></i></span><i class="fas fa-chevron-right" style="color:var(--muted)"></i></div>').join('')
                 }else{
                     cloudOk=false;
                     list.innerHTML=cloudRetryHtml('No leaks detected in your cloud. Upload via SFTP first.',(d&&(d.note||d.error))||'');
@@ -3005,7 +3057,11 @@
 
         function selectResource(i){
             selRes=i;
-            document.querySelectorAll('.res-card').forEach((c,idx)=>c.classList.toggle('selected',idx===i));
+            document.querySelectorAll('.res-card').forEach((c,idx)=>{
+                const on=idx===i;
+                c.classList.toggle('selected',on);
+                c.setAttribute('aria-selected',on?'true':'false');
+            });
             const res=cloudFiles[i];
             document.getElementById('cloudPath').value=res.editor+'/'+res.resource;
             document.getElementById('destPath').innerHTML='Destination Path: <strong>'+res.editor+'/'+res.resource+'</strong>';
@@ -3438,7 +3494,7 @@
 
         updateLivePreview();
     </script>
-    <script src="js/script.js?v=92"></script>
+    <script src="js/script.js?v=115"></script>
 
 <footer class="footer">
         <div class="container">
@@ -3461,7 +3517,7 @@
                 <li><a href="/feed">Feed</a></li>
                         <li><a href="/plugins">Plugins</a></li>
                         <li><a href="/requests">Requests</a></li>
-                        <li><a href="/audio">Audios</a></li>
+                        <li><a href="/audios">Audios</a></li>
                     </ul>
                 </div>
                 <div class="footer-links">
