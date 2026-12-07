@@ -811,7 +811,9 @@
                 var iconCls = PLATFORM_ICONS[plat] || 'fas fa-link';
                 var cls = 'pe-preview-tag' + (plat === 'spotify' ? ' is-spotify' : '');
                 var avatarHtml = item.avatar ? '<img src="' + esc(item.avatar) + '" alt="" onerror="this.remove()">' : '<i class="' + esc(iconCls) + '"></i>';
-                var text = item.handle ? (GAME_KEYS.indexOf(plat) !== -1 ? item.handle : '@' + item.handle) : (item.label || 'Link');
+                var text = plat === 'spotify' && item.name
+                    ? item.name
+                    : (item.handle ? (GAME_KEYS.indexOf(plat) !== -1 ? item.handle : '@' + item.handle) : (item.label || 'Link'));
                 return '<span class="' + cls + '">' + avatarHtml + '<span>' + esc(item.label || plat || 'Link') + ' · ' + esc(text) + '</span></span>';
             }).join('');
             $('previewTags').innerHTML = tagsHtml;

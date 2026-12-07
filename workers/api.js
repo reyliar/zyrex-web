@@ -5245,48 +5245,250 @@ function zyrexCreditFfx(bytes) {
   return out;
 }
 
+const FFX_LEGACY_CREDIT_RE = /^(?:(?:zyrexediting\.xyz|6ureleaks\.com)\s*(?:[\u2022\u0387\u00b7•·\-:|]+)\s*)/i;
+
+function ffxWriteU32(bytes, o, val) {
+  bytes[o] = (val >>> 24) & 0xff;
+  bytes[o + 1] = (val >>> 16) & 0xff;
+  bytes[o + 2] = (val >>> 8) & 0xff;
+  bytes[o + 3] = val & 0xff;
+}
+
+function ffxMakeChunk(id, payload) {
+  const pad = payload.length & 1;
+  const out = new Uint8Array(8 + payload.length + pad);
+  for (let i = 0; i < 4; i++) out[i] = id.charCodeAt(i);
+  ffxWriteU32(out, 4, payload.length);
+  out.set(payload, 8);
+  return out;
+}
+
+function ffxReadTextChunk(rawChunk) {
+  if (!rawChunk || rawChunk.length < 16) return null;
+  const id = traceFourCC(rawChunk, 0);
+  if (id !== "tdsn" && id !== "fnam") return null;
+  const size = traceU32(rawChunk, 4);
+  if (8 + size > rawChunk.length || size < 8) return null;
+  const enc = traceFourCC(rawChunk, 8);
+  if (enc !== "Utf8" && enc !== "TEXT") return null;
+  const textLen = traceU32(rawChunk, 12);
+  if (textLen > size - 8) return null;
+  const text = traceTextDecoder().decode(rawChunk.subarray(16, 16 + textLen));
+  return { id, enc, text };
+}
+
+function ffxRebuildTextChunk(id, enc, newText) {
+  const encoded = traceTextEncoder().encode(newText);
+  const payload = new Uint8Array(8 + encoded.length);
+  for (let i = 0; i < 4; i++) payload[i] = enc.charCodeAt(i);
+  ffxWriteU32(payload, 4, encoded.length);
+  payload.set(encoded, 8);
+  return ffxMakeChunk(id, payload);
+}
+
+function ffxTdspPathNames(rawChunk) {
+  if (!rawChunk || rawChunk.length < 12) return null;
+  if (traceFourCC(rawChunk, 0) !== "LIST" || traceFourCC(rawChunk, 8) !== "tdsp") return null;
+  const size = traceU32(rawChunk, 4);
+  const end = 8 + size;
+  if (end > rawChunk.length) return null;
+  let o = 12;
+  const tdsiNames = [];
+  while (o + 8 <= end) {
+    const cid = traceFourCC(rawChunk, o);
+    const csz = traceU32(rawChunk, o + 4);
+    const cend = o + 8 + csz;
+    if (cend > end) return null;
+    if (cid === "LIST" && csz >= 4 && traceFourCC(rawChunk, o + 8) === "tdsi") {
+      let inner = o + 12;
+      let tdmn = "";
+      while (inner + 8 <= cend) {
+        const iid = traceFourCC(rawChunk, inner);
+        const isz = traceU32(rawChunk, inner + 4);
+        if (inner + 8 + isz > cend) break;
+        if (iid === "tdmn") {
+          tdmn = traceTextDecoder().decode(rawChunk.subarray(inner + 8, inner + 8 + isz)).replace(/\0+$/, "");
+        }
+        inner += 8 + isz + (isz & 1);
+      }
+      tdsiNames.push(tdmn);
+    }
+    o = cend + (csz & 1);
+  }
+  return tdsiNames;
+}
+
+function ffxRepairChunkList(bytes, start, end, listType, stats) {
+  const chunks = [];
+  let o = start;
+  while (o + 8 <= end) {
+    const id = traceFourCC(bytes, o);
+    const size = traceU32(bytes, o + 4);
+    const payloadEnd = o + 8 + size;
+    if (!traceIsFourCC(id) || payloadEnd > end) {
+      chunks.push({ raw: bytes.subarray(o, end), modified: false });
+      o = end;
+      break;
+    }
+    const alignedEnd = Math.min(end, payloadEnd + (size & 1));
+    if (id === "LIST" && size >= 4) {
+      const childType = traceFourCC(bytes, o + 8);
+      const inner = ffxRepairChunkList(bytes, o + 12, payloadEnd, childType, stats);
+      if (inner.modified) {
+        let totalLen = 4;
+        for (const c of inner.parts) totalLen += c.length;
+        const payload = new Uint8Array(totalLen);
+        for (let i = 0; i < 4; i++) payload[i] = childType.charCodeAt(i);
+        let pos = 4;
+        for (const c of inner.parts) { payload.set(c, pos); pos += c.length; }
+        chunks.push({ raw: ffxMakeChunk("LIST", payload), modified: true });
+      } else {
+        chunks.push({ raw: bytes.subarray(o, alignedEnd), modified: false });
+      }
+    } else {
+      chunks.push({ raw: bytes.subarray(o, alignedEnd), modified: false });
+    }
+    o = alignedEnd;
+  }
+  if (o < end) chunks.push({ raw: bytes.subarray(o, end), modified: false });
+
+  let modified = chunks.some(c => c.modified);
+  const hasDeepPathEffects = new Set();
+  if (listType === "besc") {
+    for (const c of chunks) {
+      const names = ffxTdspPathNames(c.raw);
+      if (names && names.length >= 3 && names[0] === "ADBE Effect Parade" && names[1]) {
+        hasDeepPathEffects.add(names[1]);
+      }
+    }
+  }
+  const outParts = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const cur = chunks[i].raw;
+    // Pattern A: Injected 2-level LIST(tdsp) + tdsn("zyrexediting.xyz • ...") directly in LIST(besc)
+    // when the effect already has a 3+ level property path in LIST(besc).
+    if (listType === "besc" && i + 1 < chunks.length) {
+      const names = ffxTdspPathNames(cur);
+      if (names && names.length === 2 && names[0] === "ADBE Effect Parade" && hasDeepPathEffects.has(names[1])) {
+        const nextText = ffxReadTextChunk(chunks[i + 1].raw);
+        if (nextText && nextText.id === "tdsn" && FFX_LEGACY_CREDIT_RE.test(nextText.text)) {
+          stats.removedPairs += 1;
+          modified = true;
+          i += 1; // skip both tdsp and tdsn
+          continue;
+        }
+      }
+    }
+    // Pattern B: Prefixed tdsn/fnam anywhere in container
+    const textInfo = ffxReadTextChunk(cur);
+    if (textInfo && FFX_LEGACY_CREDIT_RE.test(textInfo.text)) {
+      const stripped = textInfo.text.replace(FFX_LEGACY_CREDIT_RE, "");
+      if (stripped !== textInfo.text && stripped.length > 0) {
+        stats.strippedLabels += 1;
+        modified = true;
+        outParts.push(ffxRebuildTextChunk(textInfo.id, textInfo.enc, stripped));
+        continue;
+      }
+    }
+    outParts.push(cur);
+  }
+  return { parts: outParts, modified };
+}
+
+function repairFfxCredits(bytes) {
+  const parts = traceSplitFfx(bytes);
+  if (!parts) return null;
+  const stats = { removedPairs: 0, strippedLabels: 0 };
+  const rebuilt = ffxRepairChunkList(parts.container, 12, parts.container.length, "FaFX", stats);
+  let out = bytes;
+  let rifxChanged = false;
+  if (rebuilt.modified) {
+    let bodyLen = 4;
+    for (const p of rebuilt.parts) bodyLen += p.length;
+    const newContainer = new Uint8Array(8 + bodyLen);
+    newContainer.set(parts.container.subarray(0, 4), 0); // "RIFX"
+    ffxWriteU32(newContainer, 4, bodyLen);
+    newContainer.set(parts.container.subarray(8, 12), 8); // "FaFX"
+    let pos = 12;
+    for (const p of rebuilt.parts) { newContainer.set(p, pos); pos += p.length; }
+    out = new Uint8Array(newContainer.length + parts.tail.length);
+    out.set(newContainer, 0);
+    out.set(parts.tail, newContainer.length);
+    rifxChanged = true;
+  }
+  // Ensure XMP credit is present without touching RIFX body
+  let xmpAdded = false;
+  if (!zyrexCreditPresent(out)) {
+    const withXmp = zyrexCreditFfx(out);
+    if (withXmp) {
+      out = withXmp;
+      xmpAdded = true;
+    }
+  }
+  if (!rifxChanged && !xmpAdded) return null;
+  return { bytes: out, rifxChanged, xmpAdded, removedPairs: stats.removedPairs, strippedLabels: stats.strippedLabels };
+}
+
 // Credits every .ffx under one leak folder. Files already carrying the credit, folders
 // that are not presets and anything past the size cap are left exactly as stored.
 const ZYREX_CREDIT_MAX_FILES = 400;
 
-async function creditLeakFfx(env, prefix, { isProdBucket = true, maxFiles = ZYREX_CREDIT_MAX_FILES } = {}) {
+async function creditLeakFfx(env, prefix, { isProdBucket = true, maxFiles = ZYREX_CREDIT_MAX_FILES, repair = false } = {}) {
   const bucket = isProdBucket ? (env.STORAGE_PROD || env.STORAGE) : env.STORAGE;
-  const normalized = normalizeR2Prefix(prefix);
+  const normalized = preserveR2Prefix(prefix) || normalizeR2Prefix(prefix);
   const cap = Math.max(1, Math.min(ZYREX_CREDIT_MAX_FILES, Number(maxFiles) || ZYREX_CREDIT_MAX_FILES));
-  if (!bucket || !normalized) return { credited: 0, skipped: 0, files: [] };
+  if (!bucket || !normalized) return { credited: 0, repaired: 0, skipped: 0, files: [] };
   const objects = await r2List(env, normalized, isProdBucket).catch(() => []);
   let credited = 0;
+  let repaired = 0;
   let skipped = 0;
   const files = [];
   for (const object of objects) {
-    if (credited + skipped >= cap) break;
+    if (credited + repaired + skipped >= cap) break;
     if (!/\.ffx$/i.test(object.key)) continue;
     const size = Number(object.size);
     if (!Number.isSafeInteger(size) || size <= 0 || size > TRACE_MAX_FILE_BYTES) { skipped += 1; continue; }
     try {
-      // A file this Worker already credited says so in its metadata, so a repeated pass
-      // costs one HEAD per preset instead of downloading it again.
       const head = await bucket.head(object.key).catch(() => null);
-      if (String(head?.customMetadata?.zyrex_credit || "") === "1") { skipped += 1; continue; }
+      if (!repair && String(head?.customMetadata?.zyrex_credit || "") === "1") { skipped += 1; continue; }
+      if (repair && String(head?.customMetadata?.ffx_repaired || "") === "1") { skipped += 1; continue; }
       const stored = await bucket.get(object.key);
       if (!stored) { skipped += 1; continue; }
       const bytes = new Uint8Array(await stored.arrayBuffer());
-      if (zyrexCreditPresent(bytes)) { skipped += 1; continue; }
-      const creditedBytes = zyrexCreditFfx(bytes);
-      if (!creditedBytes) { skipped += 1; continue; }
+      const repairRes = repairFfxCredits(bytes);
+      if (!repairRes) {
+        if (repair && !head?.customMetadata?.ffx_repaired) {
+          // Stamp metadata so future sweeps skip clean files with a single HEAD
+          await bucket.put(object.key, bytes, {
+            httpMetadata: { contentType: "application/octet-stream" },
+            customMetadata: {
+              ...(head?.customMetadata || {}),
+              ...(zyrexCreditPresent(bytes) ? { zyrex_credit: "1" } : {}),
+              ffx_repaired: "1",
+            },
+          }).catch(() => null);
+        }
+        skipped += 1;
+        continue;
+      }
       const name = relativeR2Name(object.key, normalized);
-      await bucket.put(object.key, creditedBytes, {
+      await bucket.put(object.key, repairRes.bytes, {
         httpMetadata: { contentType: "application/octet-stream" },
-        customMetadata: { zyrex_credit: "1", credited_at: new Date().toISOString() },
+        customMetadata: {
+          zyrex_credit: zyrexCreditPresent(repairRes.bytes) ? "1" : String(head?.customMetadata?.zyrex_credit || ""),
+          credited_at: new Date().toISOString(),
+          ffx_repaired: "1",
+        },
       });
-      credited += 1;
-      files.push(name);
+      if (repairRes.rifxChanged) repaired += 1;
+      else credited += 1;
+      files.push({ name, rifxChanged: repairRes.rifxChanged, removedPairs: repairRes.removedPairs, strippedLabels: repairRes.strippedLabels });
     } catch (error) {
-      console.warn("FFX credit skipped:", object.key, error?.message || String(error));
+      console.warn("FFX credit/repair skipped:", object.key, error?.message || String(error));
       skipped += 1;
     }
   }
-  return { credited, skipped, files };
+  return { credited, repaired, skipped, files };
 }
 
 // Which file in a leak folder is the retired Zyrex app. The build wrote it as
@@ -7638,6 +7840,8 @@ const SOCIAL_AVATAR_HOSTS = [
   /(^|\.)steamcommunity\.com$/i,
   /(^|\.)rbxcdn\.com$/i,
   /(^|\.)roblox\.com$/i,
+  /(^|\.)scdn\.co$/i,
+  /(^|\.)spotifycdn\.com$/i,
   /^thumbnail\.zyrexediting\.xyz$/i,
   /(^|\.)giphy\.com$/i,
   /(^|\.)tenor\.com$/i,
@@ -22936,6 +23140,49 @@ export default {
           return json({ success: false, error: result.error }, result.status || 400, { "Cache-Control": "no-store" });
         }
         return json(result, 200, { "Cache-Control": "no-store" });
+      }
+
+      if (path === "/api/admin/leaks/repair-ffx" && request.method === "POST") {
+        if (!isAdminRequest(request, env, hasMasterKey)) {
+          return json({ success: false, error: "Unauthorized" }, 403, { "Cache-Control": "no-store" });
+        }
+        let body = {};
+        try { body = await request.json(); } catch (_) {}
+        const wantedId = String(body.id || url.searchParams.get("id") || "").trim();
+        const limit = Math.max(1, Math.min(25, Number.parseInt(body.limit ?? url.searchParams.get("limit") ?? "10", 10) || 10));
+        const offset = Math.max(0, Number.parseInt(body.offset ?? url.searchParams.get("offset") ?? "0", 10) || 0);
+        let products = [];
+        try { products = await dbGetProducts(env); } catch (_) {
+          return json({ success: false, error: "Could not read the catalogue" }, 503, { "Cache-Control": "no-store" });
+        }
+        const candidates = (Array.isArray(products) ? products : [])
+          .filter(product => product && product.file_path && isPresetLeakProduct(product))
+          .filter(product => (wantedId ? String(product.id) === wantedId : true))
+          .sort((a, b) => String(a.created_at || "").localeCompare(String(b.created_at || "")));
+        const batch = candidates.slice(offset, offset + limit);
+        const results = [];
+        for (const product of batch) {
+          try {
+            const summary = await creditLeakFfx(env, product.file_path, { isProdBucket: true, repair: true });
+            let archivesCleared = 0;
+            if ((summary.repaired || 0) > 0 || (summary.credited || 0) > 0) {
+              archivesCleared = await clearArchiveCache(env, product.id).catch(() => 0);
+            }
+            results.push({ id: product.id, name: product.name, file_path: product.file_path, archives_cleared: archivesCleared, ...summary });
+          } catch (error) {
+            results.push({ id: product.id, name: product.name, error: error?.message || String(error) });
+          }
+        }
+        return json({
+          success: true,
+          total_candidates: candidates.length,
+          offset,
+          limit,
+          processed: results.length,
+          has_more: offset + results.length < candidates.length,
+          next_offset: offset + results.length,
+          results,
+        }, 200, { "Cache-Control": "no-store" });
       }
 
       // The installer app is gone, so a leak folder has to hold the files a member
