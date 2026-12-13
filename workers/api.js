@@ -18032,6 +18032,28 @@ async function zyrexAudiosCollection(env, cursor, count, force) {
   return null;
 }
 
+const ZYREX_AUDIOS_COUNT_CACHE_KEY = "cache/audios/catalogue-count-v1.json";
+const ZYREX_AUDIOS_COUNT_TTL_MS = 10 * 60 * 1000;
+
+async function zyrexAudiosCatalogueCount(env) {
+  const cached = await r2GetJSON(env, ZYREX_AUDIOS_COUNT_CACHE_KEY, null).catch(() => null);
+  if (cached && Number(cached.cached_at) + ZYREX_AUDIOS_COUNT_TTL_MS > Date.now() && Number.isFinite(Number(cached.count))) {
+    return { count: Number(cached.count), cached: true };
+  }
+  const seen = new Set();
+  let cursor = "0";
+  for (let page = 0; page < 40; page += 1) {
+    const payload = await zyrexAudiosCollection(env, cursor, ZYREX_AUDIOS_MAX_PAGE_SIZE, false);
+    if (!payload) break;
+    for (const item of payload.items || []) if (item && item.id) seen.add(String(item.id));
+    if (!payload.hasMore || !payload.cursor || payload.cursor === cursor) break;
+    cursor = payload.cursor;
+  }
+  const result = { count: seen.size, cached: false };
+  if (seen.size) await r2PutJSON(env, ZYREX_AUDIOS_COUNT_CACHE_KEY, { cached_at: Date.now(), count: seen.size }).catch(() => false);
+  return result;
+}
+
 function zyrexAudiosLogAllowed(ip) {
   const now = Date.now();
   const key = String(ip || "unknown");
@@ -18629,6 +18651,11 @@ export default {
         }, 502, { "Cache-Control": "no-store" });
       }
       return json(payload, 200, { "Cache-Control": payload.stale ? "no-store" : "public, max-age=60" });
+    }
+
+    if (path === "/api/audios/count" && request.method === "GET") {
+      const result = await zyrexAudiosCatalogueCount(env);
+      return json({ success: true, count: result.count, cached: result.cached }, 200, { "Cache-Control": "public, max-age=300" });
     }
 
     if (path === "/api/audios/download" && request.method === "GET") {

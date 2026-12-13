@@ -575,8 +575,6 @@ function syncNavbarActiveState() {
         activeHref = '/audios';
     } else if (path === '/access' || path === '/access.html') {
         activeHref = '/access';
-    } else if (path === '/scenepacks' || path === '/scenepacks.html' || path === '/scenepack' || path === '/scenepack.html' || path === '/upload-scenepack' || path === '/upload-scenepack.html') {
-        activeHref = '/scenepacks';
     }
     // Other pages do not map to a primary navigation item.
 
@@ -622,24 +620,7 @@ function setupAccessLinks() {
 // The scenepack catalogue is reachable from every page, so its header entry is
 // injected once here instead of being pasted into 49 separate documents.
 function setupScenepackLinks() {
-    const navLinks = document.querySelector('.navbar .nav-links');
-    if (navLinks && !navLinks.querySelector('a[href="/scenepacks"]')) {
-        const item = document.createElement('li');
-        item.innerHTML = '<a href="/scenepacks">Scenepacks</a>';
-        // Sits right after Audios, which is where the scenepack pages place it.
-        const audioLink = navLinks.querySelector('a[href="/audios"], a[href="/audio"]');
-        if (audioLink) navLinks.insertBefore(item, audioLink.parentElement.nextSibling);
-        else navLinks.appendChild(item);
-    }
-
-    const quickLinks = document.querySelector('.footer-links ul');
-    if (quickLinks && !quickLinks.querySelector('a[href="/scenepacks"]')) {
-        const item = document.createElement('li');
-        item.innerHTML = '<a href="/scenepacks">Scenepacks</a>';
-        const accessLink = quickLinks.querySelector('a[href="/access"]');
-        quickLinks.insertBefore(item, accessLink ? accessLink.parentElement : null);
-    }
-    syncNavbarActiveState();
+    // Retired. Kept as a no-op so older page bundles cannot recreate the link.
 }
 
 if (document.readyState === 'loading') {
@@ -1118,10 +1099,12 @@ function fetchResourceStatsForHero() {
 
     var p1 = fetch('/api/resource-stats', {credentials: 'include'}).then(function(r){ return r.json(); }).catch(function(){ return null; });
     var p2 = fetch('/api/products', {credentials: 'include'}).then(function(r){ return r.json(); }).catch(function(){ return null; });
+    var p3 = fetch('/api/audios/count', {credentials: 'include', cache: 'no-store'}).then(function(r){ return r.json(); }).catch(function(){ return null; });
 
-    heroStatsLoadPromise = Promise.all([p1, p2]).then(function(results) {
+    heroStatsLoadPromise = Promise.all([p1, p2, p3]).then(function(results) {
         var rStats = results[0] || {};
         var products = results[1] || [];
+        var audioCatalogue = results[2] || {};
         if (!Array.isArray(products) && products.data) products = products.data;
         if (!Array.isArray(products)) products = window.presetsData || [];
 
@@ -1166,6 +1149,9 @@ function fetchResourceStatsForHero() {
         if (rStats && rStats.category_counts) {
             if (rStats.category_counts.presets) presetsCount = rStats.category_counts.presets;
             if (rStats.category_counts.audios) audiosCount = rStats.category_counts.audios;
+        }
+        if (audioCatalogue && audioCatalogue.success && Number.isFinite(Number(audioCatalogue.count))) {
+            audiosCount = Number(audioCatalogue.count);
         }
 
         try {

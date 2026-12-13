@@ -689,7 +689,19 @@
                 </article>
                 <aside class="contact-community-aside reveal-on-scroll reveal-delay-2">
                     <div class="community-aside-label"><i class="fab fa-discord"></i> SERVER DETAILS</div>
-                    <iframe src="https://discord.com/widget?id=1518954946110685184&amp;theme=dark" width="350" height="500" allowtransparency="true" frameborder="0" sandbox="allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-scripts" title="Zyrex Discord server"></iframe>
+                    <div class="zyrex-discord-widget" id="zyrexDiscordWidget" aria-live="polite">
+                        <div class="zyrex-discord-widget-head">
+                            <div><span class="zyrex-discord-eyebrow">LIVE COMMUNITY</span><h3 id="customDiscordName">Zyrex Discord</h3></div>
+                            <span class="zyrex-discord-live"><i></i><span id="customDiscordOnline">--</span> online</span>
+                        </div>
+                        <div class="zyrex-discord-metrics">
+                            <div><strong id="customDiscordMembers">--</strong><span>Total members</span></div>
+                            <div><strong id="customDiscordBoost">--</strong><span>Boost level</span></div>
+                        </div>
+                        <div class="zyrex-discord-member-title">Members online</div>
+                        <div class="zyrex-discord-members" id="customDiscordMembersList"><span class="zyrex-discord-loading">Loading community...</span></div>
+                        <a class="zyrex-discord-join" id="customDiscordInvite" href="https://discord.gg/4J3tars4QS" target="_blank" rel="noopener noreferrer"><i class="fab fa-discord"></i> Join the server</a>
+                    </div>
                 </aside>
             </div>
         </div>
@@ -758,7 +770,7 @@
         };
     </script>
     <script src="/js/product-overrides.js?v=2"></script>
-    <script src="js/script.js?v=115"></script>
+    <script src="js/script.js?v=116"></script>
     <script>
         // Scroll Reveal Observer
         document.addEventListener('DOMContentLoaded', () => {
@@ -844,6 +856,27 @@
                     console.warn('Discord community stats unavailable:', error);
                     if (statsStatus) statsStatus.textContent = zt('Server statistics are temporarily unavailable');
                 });
+            const widget = document.getElementById('zyrexDiscordWidget');
+            const escWidget = value => String(value == null ? '' : value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+            const paintDiscordWidget = (data, stats) => {
+                if (!widget) return;
+                const members = Array.isArray(data.members) ? data.members : [];
+                const total = Number(stats && stats.member_count) || Number(data.members_count) || members.length;
+                const boosts = Number(stats && stats.boost_level);
+                document.getElementById('customDiscordName').textContent = data.name || (stats && stats.name) || 'Zyrex Discord';
+                document.getElementById('customDiscordMembers').textContent = total.toLocaleString();
+                document.getElementById('customDiscordOnline').textContent = (Number(data.presence_count) || members.length).toLocaleString();
+                document.getElementById('customDiscordBoost').textContent = Number.isFinite(boosts) && boosts > 0 ? boosts.toLocaleString() : '—';
+                if (data.instant_invite) document.getElementById('customDiscordInvite').href = data.instant_invite;
+                document.getElementById('customDiscordMembersList').innerHTML = members.slice(0, 12).map(member => {
+                    const avatar = member.avatar_url || '/assets/content.png';
+                    return '<div class="zyrex-discord-member" title="' + escWidget(member.username || member.nick || 'Discord member') + '"><img src="' + escWidget(avatar) + '" alt=""><span></span></div>';
+                }).join('') || '<span class="zyrex-discord-loading">No online members to show.</span>';
+            };
+            Promise.all([
+                fetch('https://discord.com/api/guilds/1518954946110685184/widget.json', { cache: 'no-store' }).then(r => r.ok ? r.json() : null).catch(() => null),
+                fetch('/api/guild/stats', { headers: { 'Accept': 'application/json' }, cache: 'no-store' }).then(r => r.ok ? r.json() : null).catch(() => null)
+            ]).then(([data, stats]) => { if (data) paintDiscordWidget(data, stats || {}); });
         });
     </script>
     <script src="/js/page-motion.js?v=6"></script>
