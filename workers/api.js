@@ -9,6 +9,7 @@ const VERIFY_BOT_API = "https://storage.zyrexediting.xyz";
 const FILE_API = "https://storage.zyrexediting.xyz";  // Python file server via Cloudflare Tunnel (local)
 const SFTPGO_API = "https://storage.zyrexediting.xyz/api/v2";  // SFTPGo via Cloudflare Tunnel (local)
 const ADMIN_IDS = ["1421177012814614548"];
+const TICKET_STAFF_TEAM_ROLE_ID = "1523366782327459952";
 const ZYREX_MASTER_KEY = "zyrex_master_k9x7v2m4q8p1w5e6r3t0y9u8i7o6a5s4d";
 const SITE_LOG_CHANNEL_ID = "1555595493936070667";
 // Downloads are archived in their own room so the site-error channel stays readable.
@@ -23165,6 +23166,20 @@ export default {
         }).catch(error => ({ ok: false, status: 502, json: async () => ({ success: false, error: error?.name === "TimeoutError" ? "Zyrex API timed out." : "Could not reach Zyrex API." }) }));
         const result = await upstream.json().catch(() => ({ success: false, error: "Zyrex API returned invalid JSON." }));
         return json({ success: upstream.ok, status: upstream.status, endpoint, result }, upstream.ok ? 200 : (upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502), { "Cache-Control": "no-store" });
+      }
+
+      if (path.startsWith("/api/tickets/archive/") && request.method === "GET") {
+        const session = parseSession(request.headers.get("Cookie"), request);
+        if (!session) return new Response("Sign in with Discord.", { status: 401, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
+        const member = await resolveGuildMember(env, session.userId, { maxAgeMs: 60 * 1000 }).catch(() => null);
+        if (!member || member.in_guild !== true || !member.roles.includes(TICKET_STAFF_TEAM_ROLE_ID)) {
+          return new Response("Staff access required.", { status: 403, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
+        }
+        const archiveId = path.slice("/api/tickets/archive/".length).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 120);
+        if (!archiveId) return new Response("Archive not found.", { status: 404 });
+        const object = await env.STORAGE.get(`tickets/archives/${archiveId}.html`);
+        if (!object) return new Response("Archive not found.", { status: 404 });
+        return new Response(object.body, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" } });
       }
 
       // Founder panel: every leak in one list, including the ones hidden or deleted by an
