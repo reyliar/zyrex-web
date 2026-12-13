@@ -18807,6 +18807,8 @@ export default {
       const profile = extractScrapinProfile(payload);
       const name = String(payload.name || payload.nickname || profile.name || profile.handle || detected.handle).trim();
       const handle = String(payload.username || payload.handle || profile.handle || detected.handle).replace(/^@+/, "").trim();
+      const rawAvatar = String(payload.avatar || profile.avatar || "");
+      const avatar = rawAvatar ? (await mirrorSocialAvatar(env, rawAvatar, detected.platform.key, handle).catch(() => "")) || rawAvatar : "";
       return json({
         success: true,
         source: "zyrex-api",
@@ -18814,8 +18816,8 @@ export default {
         nickname: name,
         username: handle,
         account_id: String(payload.account_id || profile.account_id || ""),
-        avatar: String(payload.avatar || profile.avatar || ""),
-        cdn_avatar: String(payload.avatar || profile.avatar || ""),
+        avatar,
+        cdn_avatar: avatar,
         bioLink: payload.bioLink || (payload.links || [])[0] || null,
         bio: String(payload.bio || payload.description || ""),
         links: Array.isArray(payload.links) ? payload.links : [],
