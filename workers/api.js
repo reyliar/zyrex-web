@@ -8388,6 +8388,23 @@ function findScrapinAvatar(value, depth = 0) {
   return "";
 }
 
+async function zyrexProfileRequest(env, url, path, params, { timeoutMs = 25000 } = {}) {
+  const apiKey = String(env?.ZYREX_API_KEY || "");
+  if (!apiKey) return null;
+  const base = String(env?.ZYREX_API_URL || "https://storage.zyrexediting.xyz/api/zyrex-api").replace(/\/+$/, "");
+  try {
+    const response = await fetch(`${base}/v1/profile`, {
+      method: "POST",
+      headers: { "X-Zyrex-API-Key": apiKey, "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ url, path, params }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return response.ok ? response.json().catch(() => null) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 async function resolveSocialLink(env, link, { force = false } = {}) {
   const url = String((link && link.url) || "").trim();
   const base = { label: String((link && link.label) || "Link").slice(0, 24), url, platform: "", icon: "", handle: "", verified: false };
@@ -8450,12 +8467,12 @@ async function resolveSocialLink(env, link, { force = false } = {}) {
     const profile = {};
     if (apiKey && detected.handle) {
       const request = detected.platform.request(detected.handle, url);
-      const payload = await scrapinRequest(env, request.path, request.params, { timeoutMs: 10000 });
+      const payload = await zyrexProfileRequest(env, url, request.path, request.params, { timeoutMs: 25000 });
       if (payload) Object.assign(profile, extractScrapinProfile(payload));
     }
     if (!profile.name && !profile.avatar) {
-      // Nothing came back from the paid scraper (outage, quota or an expired plan), so the
-      // platform's own public endpoint answers instead.
+      // Zyrex could not resolve the public profile, so the platform's own public
+      // endpoint is the final metadata fallback.
       Object.assign(profile, await publicSocialProfile(detected.platform.key, detected.handle, url));
     }
     // A photo is only kept when it could be copied to our own CDN; when the source has no
@@ -8650,7 +8667,8 @@ async function scrapinSocialProfile(env, value, { throwOnError = false } = {}) {
     // Keep the pasted URL intact. YouTube channel IDs and LinkedIn profile URLs
     // cannot safely be reconstructed as @handles.
     const request_ = detected.platform.request(detected.handle, String(value || detected.platform.build(detected.handle)));
-    const target = new URL("/v1/profile", String(env?.ZYREX_API_URL || "https://storage.zyrexediting.xyz/api/zyrex-api"));
+    const base = String(env?.ZYREX_API_URL || "https://storage.zyrexediting.xyz/api/zyrex-api").replace(/\/+$/, "");
+    const target = new URL(`${base}/v1/profile`);
     for (const [key, value_] of Object.entries(request_.params)) target.searchParams.set(key, value_);
     const response = await fetch(target.toString(), {
       method: "POST",
@@ -26388,7 +26406,8 @@ export default {
         }
         const results = [];
         for (const request_ of calls) {
-      const target = new URL("/v1/profile", String(env?.ZYREX_API_URL || "https://storage.zyrexediting.xyz/api/zyrex-api"));
+      const base = String(env?.ZYREX_API_URL || "https://storage.zyrexediting.xyz/api/zyrex-api").replace(/\/+$/, "");
+      const target = new URL(`${base}/v1/profile`);
           for (const [key, value] of Object.entries(request_.params)) target.searchParams.set(key, value);
           let status = 0;
           let payload = null;
