@@ -914,8 +914,15 @@ export default {
     if (pathname === "/preset" || pathname === "/preset.html") {
       return Response.redirect(`${url.origin}/leak${url.search}`, 301);
     }
+    // The audio catalogue moved to /audios, so old links and bookmarks keep working.
+    if (pathname === "/audio" || pathname === "/audio.html") {
+      return Response.redirect(`${url.origin}/audios${url.search}`, 301);
+    }
     if (["/more", "/more.html"].includes(pathname)) {
-      return Response.redirect(`${url.origin}/audio${url.search}`, 301);
+      return Response.redirect(`${url.origin}/audios${url.search}`, 301);
+    }
+    if (/^\/(?:admin-)?scenepacks?(?:\.html)?$/.test(pathname) || /^\/upload-scenepack(?:\.html)?$/.test(pathname)) {
+      return Response.redirect(`${url.origin}/leaks${url.search}`, 301);
     }
     // The retired per-product scenepack page now lives in the scenepack catalogue.
     if (["/product-scenepack", "/product-scenepack.html"].includes(pathname)) {

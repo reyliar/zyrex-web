@@ -2,7 +2,7 @@
  * Zyrex Audios — /audios catalogue controller.
  *
  * The catalogue is served by /api/audios/collection, which mirrors the curated
- * TikTok audio collection through Scrapin. This file owns the paging cursor,
+* TikTok audio collection through the Zyrex API. This file owns the paging cursor,
  * the search/sort state, the chunked grid rendering (ChunkStore) and the video
  * modal with watermark-free downloads.
  */

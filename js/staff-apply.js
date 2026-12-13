@@ -243,7 +243,11 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         }).then(function (response) {
-            return response.json().then(function (data) { return { ok: response.ok, data: data }; });
+            return response.text().then(function (text) {
+                var data = {};
+                try { data = text ? JSON.parse(text) : {}; } catch (_) { data = {}; }
+                return { ok: response.ok, status: response.status, data: data };
+            });
         }).then(function (result) {
             if (!result.ok || !result.data.success) throw new Error(result.data.error || 'Your application could not be sent.');
             formStatus.textContent = 'Sent. We answer in your Discord DMs.';
@@ -255,8 +259,10 @@
             loadRole();
             if (formStatus.scrollIntoView) formStatus.scrollIntoView({ behavior: 'smooth', block: 'center' });
         }).catch(function (error) {
-            formStatus.textContent = error.message || 'Your application could not be sent.';
-            formStatus.classList.add('is-error');
+            if (formStatus) {
+                formStatus.textContent = error.message || 'Your application could not be sent.';
+                formStatus.classList.add('is-error');
+            }
             loadRole();
         }).finally(function () {
             state.submitting = false;

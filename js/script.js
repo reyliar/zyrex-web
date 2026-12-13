@@ -15,6 +15,20 @@ window.ZyrexHistory = {
 };
 window.ZyrexHistory.remember();
 
+// Scenepacks were retired from the public catalogue. Remove stale links from
+// shared and admin navigation even when an older HTML shell is cached.
+(function removeRetiredScenepackLinks() {
+    function clean() {
+        document.querySelectorAll('a[href*="scenepack"], [data-route*="scenepack"]').forEach(function (node) {
+            var item = node.closest('li, .nav-item, .footer-links, .admin-nav-item') || node;
+            if (item && item !== document.body) item.remove();
+            else node.remove();
+        });
+    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', clean, { once: true });
+    else clean();
+})();
+
 // Timed pollers stand down while the tab is hidden or the device is offline: a
 // background tab cannot show the update, and every avoidable request is another
 // chance for a split-second network blip to look like a site fault.
@@ -557,8 +571,8 @@ function syncNavbarActiveState() {
         activeHref = '/feed';
     } else if (path === '/requests' || path === '/requests.html') {
         activeHref = '/requests';
-    } else if (path === '/audio' || path === '/audio.html') {
-        activeHref = '/audio';
+    } else if (path === '/audios' || path === '/audios.html' || path === '/audio' || path === '/audio.html') {
+        activeHref = '/audios';
     } else if (path === '/access' || path === '/access.html') {
         activeHref = '/access';
     } else if (path === '/scenepacks' || path === '/scenepacks.html' || path === '/scenepack' || path === '/scenepack.html' || path === '/upload-scenepack' || path === '/upload-scenepack.html') {
@@ -592,7 +606,7 @@ function setupAccessLinks() {
     if (navLinks && !navLinks.querySelector('a[href="/access"]')) {
         const item = document.createElement('li');
         item.innerHTML = '<a href="/access">Access</a>';
-        const audioLink = navLinks.querySelector('a[href="/audio"]');
+        const audioLink = navLinks.querySelector('a[href="/audios"], a[href="/audio"]');
         navLinks.insertBefore(item, audioLink ? audioLink.parentElement : null);
     }
 
@@ -613,7 +627,7 @@ function setupScenepackLinks() {
         const item = document.createElement('li');
         item.innerHTML = '<a href="/scenepacks">Scenepacks</a>';
         // Sits right after Audios, which is where the scenepack pages place it.
-        const audioLink = navLinks.querySelector('a[href="/audio"]');
+        const audioLink = navLinks.querySelector('a[href="/audios"], a[href="/audio"]');
         if (audioLink) navLinks.insertBefore(item, audioLink.parentElement.nextSibling);
         else navLinks.appendChild(item);
     }
@@ -736,41 +750,37 @@ let lastScrollY = 0;
 let studioSidebar = document.querySelector('.studio-sidebar');
 
 if (navbar || studioSidebar) {
-    // Scroll direction alone is too twitchy: a couple of pixels of jitter would
-    // flip the bar in and out. These thresholds require a deliberate gesture,
-    // and the reveal needs less travel than the hide so it feels immediate.
-    var NAV_HIDE_AFTER = 14;
-    var NAV_SHOW_AFTER = 6;
-    // Start from the restored scroll position, otherwise a page reloaded halfway
-    // down would treat the first event as a downward scroll and hide the bar.
-    let navAnchorY = window.scrollY || 0;
+    // The floating island only opens while the page sits at the very top. A reload
+    // halfway down must not start in the open state, so it is synced once up front.
+    // The two thresholds are deliberately split (open at the very top, close a little
+    // below) so scroll jitter can never flip the morph back and forth mid-gesture.
+    var NAV_ISLAND_OPEN_BELOW = 16;
+    var NAV_ISLAND_CLOSE_ABOVE = 48;
+
+    function syncNavIsland(scrollY) {
+        if (!navbar) return;
+        var y = Number(scrollY) || 0;
+        var isOpen = navbar.classList.contains('nav-island-open');
+        if (!isOpen && y <= NAV_ISLAND_OPEN_BELOW) {
+            navbar.classList.add('nav-island-open');
+        } else if (isOpen && y > NAV_ISLAND_CLOSE_ABOVE) {
+            navbar.classList.remove('nav-island-open');
+        }
+    }
+    if (navbar) syncNavIsland(window.scrollY || 0);
 
     window.addEventListener('scroll', () => {
         const currentScrollY = window.scrollY;
         if (!studioSidebar) studioSidebar = document.querySelector('.studio-sidebar');
         
-        // Scrolled class (compact style when not at top)
+        // Scrolled class (compact style when not at top). The bar itself never hides:
+        // it stays put and only morphs between the island and the capsule shapes.
         if (navbar) {
+            syncNavIsland(currentScrollY);
             if (currentScrollY > 50) {
                 navbar.classList.add('scrolled');
             } else {
                 navbar.classList.remove('scrolled');
-                navbar.classList.remove('nav-hidden');
-                navAnchorY = 0;
-            }
-            
-            // Hide on scroll down, show on scroll up (only when past 100px)
-            if (currentScrollY > 100) {
-                const delta = currentScrollY - navAnchorY;
-                if (delta > NAV_HIDE_AFTER) {
-                    navbar.classList.add('nav-hidden');
-                    navAnchorY = currentScrollY;
-                } else if (delta < -NAV_SHOW_AFTER) {
-                    navbar.classList.remove('nav-hidden');
-                    navAnchorY = currentScrollY;
-                }
-            } else {
-                navAnchorY = currentScrollY;
             }
         }
 
@@ -2576,26 +2586,256 @@ window.ZyrexInstallGuide = (function () {
 // ==========================================
 console.log('Zyrex - Website loaded successfully!');
 
-// Small liquid-glass cursor with gentle follow motion and a quiet click tick.
+// A liquid-glass cursor that mirrors the native pointer's meaning: arrow, hand, text beam,
+// scroll arrows, grab, resize, zoom and so on. The glyph is resolved once per element the
+// pointer enters (never per movement), so sweeping across a grid of cards cannot restyle the
+// page, and the moving node carries no filters — only a composited transform.
 (function setupMacCursorHover() {
-    if (!window.matchMedia || !window.matchMedia('(hover:hover) and (pointer:fine)').matches || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (!window.matchMedia) return;
+    if (!window.matchMedia('(hover:hover) and (pointer:fine)').matches) return;
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
     var body = document.body;
     if (!body || body.dataset.zrCursorReady === '1') return;
     body.dataset.zrCursorReady = '1';
-    var halo = document.createElement('span');
-    halo.className = 'zr-cursor-halo';
-    halo.setAttribute('aria-hidden', 'true');
-    halo.innerHTML = '<svg class="zr-cursor-shape zr-cursor-arrow" viewBox="0 0 32 42" focusable="false"><defs><linearGradient id="zrCursorArrowGlass" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="white" stop-opacity=".96"/><stop offset=".48" stop-color="var(--zr-cursor-accent,#ff3158)" stop-opacity=".26"/><stop offset="1" stop-color="var(--zr-cursor-accent,#ff3158)" stop-opacity=".72"/></linearGradient></defs><path d="M3 2.5v34l8.4-9.2 6.1 12.1 6.1-3.1-6.2-12.2h12.1L3 2.5z"/></svg>' +
-        '<svg class="zr-cursor-shape zr-cursor-hand" viewBox="0 0 38 42" focusable="false"><defs><linearGradient id="zrCursorHandGlass" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="white" stop-opacity=".96"/><stop offset=".48" stop-color="var(--zr-cursor-accent,#ff3158)" stop-opacity=".24"/><stop offset="1" stop-color="var(--zr-cursor-accent,#ff3158)" stop-opacity=".7"/></linearGradient></defs><path d="M12 39.5c-.2-5.2-1.5-8.5-4.7-11.9l-4.5-4.8a3.4 3.4 0 0 1 4.8-4.8l7.2 6.8V5.1a3.6 3.6 0 0 1 7.2 0v11.1a3.4 3.4 0 0 1 6.8.5v2.1a3.2 3.2 0 0 1 6.4.6v7.1c0 4.7-2.4 8.4-3.7 13H12z"/></svg>';
-    body.appendChild(halo);
-    var targetX = -100, targetY = -100, x = targetX, y = targetY, frame = 0;
-    function animateCursor() {
-        x += (targetX - x) * 0.22;
-        y += (targetY - y) * 0.22;
-        halo.style.transform = 'translate3d(' + x + 'px,' + y + 'px,0)';
-        if (Math.abs(targetX - x) + Math.abs(targetY - y) > 0.15) frame = window.requestAnimationFrame(animateCursor);
-        else frame = 0;
+
+    var GLYPHS = {
+        default: '<polygon points="4,2 4,26.4 10.2,20 14.6,29 19,27 14.4,18 23,18"/>',
+        pointer: '<path d="M11.6 30.4c-.2-4.2-1.2-6.9-3.8-9.6l-3.6-3.9a2.8 2.8 0 0 1 3.9-3.9l5.8 5.5V4.2a2.9 2.9 0 0 1 5.8 0v9a2.8 2.8 0 0 1 5.5.4v1.7a2.6 2.6 0 0 1 5.2.5v5.7c0 3.8-1.9 6.8-3 10.5z"/>',
+        text: '<rect x="10.6" y="4.6" width="10.8" height="2.6" rx=".7"/><rect x="14.7" y="4.6" width="2.6" height="22.8"/><rect x="10.6" y="24.8" width="10.8" height="2.6" rx=".7"/>',
+        'scroll-y': '<polygon points="16,1.8 22,8.6 10,8.6"/><rect x="14.2" y="7.4" width="3.6" height="17.2" rx=".6"/><polygon points="16,30.2 22,23.4 10,23.4"/>',
+        'scroll-x': '<polygon points="1.8,16 8.6,10 8.6,22"/><rect x="7.4" y="14.2" width="17.2" height="3.6" rx=".6"/><polygon points="30.2,16 23.4,10 23.4,22"/>',
+        crosshair: '<rect x="14.6" y="1.6" width="2.8" height="9.4" rx=".6"/><rect x="14.6" y="21" width="2.8" height="9.4" rx=".6"/><rect x="1.6" y="14.6" width="9.4" height="2.8" rx=".6"/><rect x="21" y="14.6" width="9.4" height="2.8" rx=".6"/><circle cx="16" cy="16" r="4.6"/>',
+        move: '<polygon points="16,1.4 21,6.9 11,6.9"/><polygon points="16,30.6 21,25.1 11,25.1"/><polygon points="1.4,16 6.9,11 6.9,21"/><polygon points="30.6,16 25.1,11 25.1,21"/><rect x="14.4" y="6.4" width="3.2" height="19.2" rx=".6"/><rect x="6.4" y="14.4" width="19.2" height="3.2" rx=".6"/>',
+        grab: '<rect x="8.4" y="12.2" width="3.8" height="10.6" rx="1.9"/><rect x="12.8" y="8.8" width="3.8" height="14" rx="1.9"/><rect x="17.2" y="9.6" width="3.8" height="13.2" rx="1.9"/><rect x="21.6" y="12.8" width="3.8" height="10" rx="1.9"/><path d="M8.4 20.4h16.8a2.4 2.4 0 0 1 2.4 2.4v2.6a4.4 4.4 0 0 1-4.4 4.4H12.6a4.2 4.2 0 0 1-4.2-4.2z"/><rect x="4.2" y="14.4" width="3.6" height="8.4" rx="1.8" transform="rotate(-24 6 18.6)"/>',
+        grabbing: '<rect x="6.6" y="13.4" width="18.8" height="12.2" rx="5"/><rect x="9.4" y="10.4" width="3.4" height="5" rx="1.7"/><rect x="14.3" y="9.4" width="3.4" height="6" rx="1.7"/><rect x="19.2" y="10.4" width="3.4" height="5" rx="1.7"/>',
+        'resize-x': '<polygon points="1.6,16 7.8,10.2 7.8,21.8"/><rect x="6.8" y="14.4" width="18.4" height="3.2" rx=".6"/><polygon points="30.4,16 24.2,10.2 24.2,21.8"/>',
+        'resize-y': '<polygon points="16,1.6 21.8,7.8 10.2,7.8"/><rect x="14.4" y="6.8" width="3.2" height="18.4" rx=".6"/><polygon points="16,30.4 21.8,24.2 10.2,24.2"/>',
+        'resize-diag': '<g transform="rotate(45 16 16)"><polygon points="1.6,16 7.8,10.2 7.8,21.8"/><rect x="6.8" y="14.4" width="18.4" height="3.2" rx=".6"/><polygon points="30.4,16 24.2,10.2 24.2,21.8"/></g>',
+        copy: '<polygon points="2.6,2 2.6,21.4 7.2,16.8 10.4,23 13.6,21.6 10.4,15.4 16.6,15.4"/><circle cx="22.6" cy="22.6" r="8.2" fill="rgba(255,255,255,.95)"/><rect x="21.2" y="17.8" width="2.8" height="9.6" rx=".8" fill="#15151b" stroke="none"/><rect x="17.8" y="21.2" width="9.6" height="2.8" rx=".8" fill="#15151b" stroke="none"/>',
+        'not-allowed': '<circle cx="16" cy="16" r="11.4"/><line x1="8.2" y1="8.2" x2="23.8" y2="23.8"/>',
+        wait: '<path d="M9.4 3.2h13.2l-6.6 12.8 6.6 12.8H9.4l6.6-12.8z"/><rect x="8.4" y="1.6" width="15.2" height="2.6" rx="1.3"/><rect x="8.4" y="27.8" width="15.2" height="2.6" rx="1.3"/>',
+        progress: '<path d="M16 4.4a11.6 11.6 0 0 1 11.6 11.6" /><path d="M16 27.6A11.6 11.6 0 0 1 4.4 16"/><polygon points="29.4,13.4 30.6,19.6 25.2,17.4"/><polygon points="2.6,18.6 1.4,12.4 6.8,14.6"/>',
+        help: '<circle cx="16" cy="12" r="8.6"/><path d="M12.6 9.2a3.5 3.5 0 1 1 4.6 3.4c-.9.4-1.4 1.1-1.4 2.1"/>',
+        'zoom-in': '<circle cx="13.6" cy="13.6" r="8.6"/><line x1="19.8" y1="19.8" x2="27.6" y2="27.6"/><line x1="9.6" y1="13.6" x2="17.6" y2="13.6"/><line x1="13.6" y1="9.6" x2="13.6" y2="17.6"/>',
+        'zoom-out': '<circle cx="13.6" cy="13.6" r="8.6"/><line x1="19.8" y1="19.8" x2="27.6" y2="27.6"/><line x1="9.6" y1="13.6" x2="17.6" y2="13.6"/>',
+        cell: '<rect x="13.4" y="4.6" width="5.2" height="22.8" rx="1"/><rect x="4.6" y="13.4" width="22.8" height="5.2" rx="1"/>',
+        'context-menu': '<polygon points="4,2 4,21.6 8.8,16.8 12,23.4 15.4,21.8 12.2,15.2 18.8,15.2"/><rect x="21.6" y="8.2" width="8.4" height="2.4" rx="1.2"/><rect x="21.6" y="14" width="8.4" height="2.4" rx="1.2"/><rect x="21.6" y="19.8" width="8.4" height="2.4" rx="1.2"/>'
+    };
+    // Where each glyph's tip sits inside the 32px box, so it lines up with the real pointer.
+    var HOTSPOT = {
+        default: [4, 2], 'context-menu': [4, 2], copy: [2.6, 2], pointer: [6.5, 1.5]
+    };
+    var CSS_KIND = {
+        pointer: 'pointer', text: 'text', 'vertical-text': 'text',
+        grab: 'grab', grabbing: 'grabbing', move: 'move', 'all-scroll': 'move',
+        'not-allowed': 'not-allowed', 'no-drop': 'not-allowed',
+        crosshair: 'crosshair', help: 'help', wait: 'wait', progress: 'progress',
+        'zoom-in': 'zoom-in', 'zoom-out': 'zoom-out', cell: 'cell',
+        copy: 'copy', alias: 'copy', 'context-menu': 'context-menu',
+        'e-resize': 'resize-x', 'w-resize': 'resize-x', 'ew-resize': 'resize-x', 'col-resize': 'resize-x',
+        'n-resize': 'resize-y', 's-resize': 'resize-y', 'ns-resize': 'resize-y', 'row-resize': 'resize-y',
+        'ne-resize': 'resize-diag', 'sw-resize': 'resize-diag', 'nw-resize': 'resize-diag',
+        'se-resize': 'resize-diag', 'nesw-resize': 'resize-diag', 'nwse-resize': 'resize-diag'
+    };
+    var POINTER_SELECTOR = 'a[href],button,[role="button"],[role="link"],summary,label,.zr-clickable';
+
+    var defs = document.createElement('div');
+    defs.className = 'zr-cursor-defs';
+    // The glyph itself is painted with the theme accent: an off-white highlight at the top,
+    // the accent through the body and a deeper shade at the tail, which reads as a glass shard
+    // rather than a flat white arrow. Stops are coloured from CSS so a theme swap re-inks it.
+    var symbolMarkup = '<linearGradient id="zr-cur-fill" x1="0.12" y1="0" x2="0.88" y2="1">'
+        + '<stop offset="0" class="zr-cur-fill-a"/>'
+        + '<stop offset="0.48" class="zr-cur-fill-b"/>'
+        + '<stop offset="1" class="zr-cur-fill-c"/>'
+        + '</linearGradient>';
+    for (var name in GLYPHS) {
+        if (!Object.prototype.hasOwnProperty.call(GLYPHS, name)) continue;
+        symbolMarkup += '<symbol id="zr-cur-' + name + '" viewBox="0 0 32 32">' + GLYPHS[name] + '</symbol>';
     }
+    defs.innerHTML = '<svg aria-hidden="true" focusable="false"><defs>' + symbolMarkup + '</defs></svg>';
+    // The cursor layers must never take part in layout. Pages that make <body> a flex box
+    // (the download host) would otherwise stretch them into real flex items and push the
+    // page off centre, so the geometry is pinned inline instead of relying on the sheet.
+    defs.style.cssText = 'position:absolute;top:0;left:0;width:0;height:0;overflow:hidden;pointer-events:none';
+    body.appendChild(defs);
+
+    var halo = document.createElement('span');
+    halo.className = 'zr-cursor';
+    halo.setAttribute('aria-hidden', 'true');
+    halo.dataset.kind = 'default';
+    halo.innerHTML = '<svg focusable="false" aria-hidden="true"><use href="#zr-cur-default"></use></svg>';
+    halo.style.cssText = 'position:fixed;top:0;left:0;width:32px;height:32px;margin:0;padding:0;pointer-events:none';
+    body.appendChild(halo);
+    var use = halo.querySelector('use');
+
+    var targetX = -120, targetY = -120, posX = targetX, posY = targetY, frame = 0;
+    var currentKind = 'default';
+    var kindCache = new WeakMap();
+
+    function clampNumber(value, limit) {
+        var number = Number(value);
+        if (!isFinite(number)) return 0;
+        return Math.max(-limit, Math.min(limit, number));
+    }
+
+    function normaliseKind(value) {
+        var key = String(value || '').trim().toLowerCase();
+        if (!key || key === 'auto' || key === 'default' || key === 'none') return 'default';
+        if (GLYPHS[key]) return key;
+        return CSS_KIND[key] || 'default';
+    }
+
+    // The cursor layer hides the OS pointer with `cursor:none`, so `getComputedStyle().cursor`
+    // can never be read back. Instead the cursor declarations are harvested from the stylesheets
+    // once, at startup, and each element is matched against them by selector — that keeps every
+    // authored cursor (chips, dividers, draggable panels) working without a style read per hover.
+    var KIND_PRIORITY = ['not-allowed', 'wait', 'progress', 'grab', 'grabbing', 'copy', 'crosshair',
+        'cell', 'help', 'zoom-in', 'zoom-out', 'move', 'resize-diag', 'resize-y', 'resize-x',
+        'text', 'context-menu', 'pointer'];
+    var authoredSelectors = null;
+    var authoredSheetCount = -1;
+
+    function harvestAuthoredCursors() {
+        var buckets = {};
+        function collect(rules) {
+            if (!rules) return;
+            for (var i = 0; i < rules.length; i += 1) {
+                var rule = rules[i];
+                var selector = rule.selectorText;
+                if (selector) {
+                    var value = rule.style && rule.style.getPropertyValue('cursor');
+                    var kind = value ? CSS_KIND[value.trim().toLowerCase()] : '';
+                    if (!kind || kind === 'default') continue;
+                    if (selector.indexOf('::') !== -1) continue;
+                    (buckets[kind] || (buckets[kind] = [])).push(selector);
+                    continue;
+                }
+                if (!rule.cssRules) continue;
+                // Grouping rules (@media, @supports, @layer) only apply while their condition holds.
+                if (rule.type === 4 && rule.media && !window.matchMedia(rule.media.mediaText).matches) continue;
+                if (rule.type === 12 && rule.conditionText && !window.matchMedia(rule.conditionText).matches) continue;
+                collect(rule.cssRules);
+            }
+        }
+        for (var s = 0; s < document.styleSheets.length; s += 1) {
+            var sheetRules = null;
+            try { sheetRules = document.styleSheets[s].cssRules; } catch (_) { sheetRules = null; }
+            collect(sheetRules);
+        }
+        authoredSelectors = {};
+        for (var kind in buckets) {
+            if (!Object.prototype.hasOwnProperty.call(buckets, kind)) continue;
+            authoredSelectors[kind] = buckets[kind].join(',');
+        }
+        authoredSheetCount = document.styleSheets.length;
+    }
+
+    function authoredKind(el) {
+        // Page chunks inject their own stylesheets after this script runs, so the harvest is
+        // refreshed whenever the sheet count changes rather than only once at startup.
+        if (!authoredSelectors || authoredSheetCount !== document.styleSheets.length) harvestAuthoredCursors();
+        for (var i = 0; i < KIND_PRIORITY.length; i += 1) {
+            var kind = KIND_PRIORITY[i];
+            var selector = authoredSelectors[kind];
+            if (!selector) continue;
+            try {
+                if (el.closest(selector)) return kind;
+            } catch (_) { /* A selector the browser rejects is simply skipped. */ }
+        }
+        return '';
+    }
+
+    var TEXT_INPUT_TYPES = 'text,search,email,url,tel,password,number,date,datetime-local,month,week,time';
+    var TEXT_SELECTOR = 'textarea,[contenteditable=""],[contenteditable="true"],input:not([type]),input[type="' + TEXT_INPUT_TYPES.replace(/,/g, '"],input[type="') + '"]';
+    var BUSY_SELECTOR = '[aria-busy="true"],.is-loading,.is-busy,.loading';
+
+    function isDisabled(el) {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.disabled === true) return true;
+        if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return true;
+        var holder = el.closest ? el.closest('[disabled],[aria-disabled="true"]') : null;
+        return Boolean(holder);
+    }
+
+    // An inline `cursor:` is free to read and always beats a heuristic, so app code can force
+    // any of the glyphs with style="cursor: grab" or data-cursor="grab".
+    function inlineKind(el) {
+        var holder = el && el.closest ? el.closest('[style*="cursor"]') : null;
+        if (!holder || !holder.style) return '';
+        return CSS_KIND[String(holder.style.cursor || '').trim().toLowerCase()] || '';
+    }
+
+    function scrollKind(el) {
+        // A pointer inside a scroll pane should say "scroll", not "arrow": the check walks up a
+        // few ancestors because the scroll container is rarely the element under the pointer.
+        var node = el;
+        var depth = 0;
+        while (node && node.nodeType === 1 && node !== body && depth < 4) {
+            var style = window.getComputedStyle(node);
+            if (depth === 0 && style.pointerEvents === 'none') return 'default';
+            var scrollsY = node.scrollHeight - node.clientHeight > 4;
+            var scrollsX = node.scrollWidth - node.clientWidth > 4;
+            var overflowY = String(style.overflowY || '');
+            var overflowX = String(style.overflowX || '');
+            var wheelY = overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'hidden';
+            var wheelX = overflowX === 'auto' || overflowX === 'scroll' || overflowX === 'hidden';
+            if (scrollsY && wheelY && scrollsX && wheelX) return 'move';
+            if (scrollsY && wheelY) return 'scroll-y';
+            if (scrollsX && wheelX) return 'scroll-x';
+            node = node.parentElement;
+            depth += 1;
+        }
+        return 'default';
+    }
+
+    // The kind is derived from markup and inline style only. Reading the *computed* cursor would
+    // be wrong here anyway: the cursor layer hides the OS pointer with `cursor:none !important`,
+    // and toggling that rule to read past it re-styles the whole document on every hover.
+    // Interactive elements are answered without touching layout at all.
+    function computeKind(el) {
+        if (!el || el.nodeType !== 1 || el === halo || el === defs) return 'default';
+        var explicit = el.closest ? el.closest('[data-cursor]') : null;
+        if (explicit) return normaliseKind(explicit.getAttribute('data-cursor'));
+        if (isDisabled(el)) return 'not-allowed';
+        var ownCursor = inlineKind(el);
+        if (ownCursor) return ownCursor;
+        if (el.matches && el.matches(TEXT_SELECTOR)) return 'text';
+        var authored = authoredKind(el);
+        if (authored) return authored;
+        if (el.closest && el.closest(BUSY_SELECTOR)) return 'wait';
+        if (el.closest && el.closest(POINTER_SELECTOR)) return 'pointer';
+        return scrollKind(el);
+    }
+
+    function applyKind(kind) {
+        if (kind === currentKind) return;
+        currentKind = kind;
+        halo.dataset.kind = kind;
+        use.setAttribute('href', '#zr-cur-' + kind);
+    }
+
+    function place() {
+        var hot = HOTSPOT[currentKind] || [16, 16];
+        halo.style.transform = 'translate3d(' + (posX - hot[0]) + 'px,' + (posY - hot[1]) + 'px,0)';
+    }
+
+    function animateCursor() {
+        var dx = targetX - posX;
+        var dy = targetY - posY;
+        posX += dx * 0.34;
+        posY += dy * 0.34;
+        place();
+        if (Math.abs(dx) + Math.abs(dy) > 0.2) {
+            frame = window.requestAnimationFrame(animateCursor);
+        } else {
+            posX = targetX;
+            posY = targetY;
+            place();
+            frame = 0;
+        }
+    }
+
     var audioContext = null;
     function playClickTick() {
         try {
@@ -2618,19 +2858,64 @@ console.log('Zyrex - Website loaded successfully!');
             oscillator.stop(now + 0.04);
         } catch (_) { /* Audio is optional; the interface stays silent if unavailable. */ }
     }
+
     document.addEventListener('pointermove', function (event) {
         if (event.pointerType !== 'mouse') return;
-        targetX = event.clientX;
-        targetY = event.clientY;
+        targetX = clampNumber(event.clientX, 1e5);
+        targetY = clampNumber(event.clientY, 1e5);
+        if (!body.classList.contains('zr-cursor-active')) {
+            // Position the glyph before it fades in so it never flies across the screen. The
+            // hiding class is added exactly once: removing it again per hover would re-style
+            // the whole document, which is what made the old cursor stutter.
+            posX = targetX;
+            posY = targetY;
+            body.classList.add('zr-cursor-ready', 'zr-cursor-active');
+            place();
+        } else if (!body.classList.contains('zr-cursor-ready')) {
+            body.classList.add('zr-cursor-ready');
+        }
         if (!frame) frame = window.requestAnimationFrame(animateCursor);
-        body.classList.add('zr-cursor-ready', 'zr-cursor-active');
-        body.classList.toggle('zr-cursor-hover', Boolean(event.target && event.target.closest && event.target.closest('a,button,[role="button"],[role="link"],input,textarea,select,label')));
     }, { passive: true });
+
+    // pointerover only fires when the pointer enters a different element, which is exactly the
+    // moment the glyph can change; pointermove never triggers a style read or a class write.
+    document.addEventListener('pointerover', function (event) {
+        if (event.pointerType !== 'mouse') return;
+        var el = event.target;
+        if (!el || el.nodeType !== 1) {
+            applyKind('default');
+            return;
+        }
+        var kind = kindCache.get(el);
+        if (!kind) {
+            kind = computeKind(el);
+            kindCache.set(el, kind);
+        }
+        applyKind(kind);
+    }, { passive: true });
+
     document.addEventListener('pointerdown', function (event) {
         if (event.pointerType !== 'mouse' || event.button !== 0) return;
-        body.classList.add('zr-cursor-pressed');
+        halo.classList.add('is-pressed');
+        if (currentKind === 'grab') applyKind('grabbing');
+        kindCache = new WeakMap();
         playClickTick();
     }, { passive: true });
-    document.addEventListener('pointerup', function () { body.classList.remove('zr-cursor-pressed'); }, { passive: true });
-    document.addEventListener('pointerleave', function () { body.classList.remove('zr-cursor-ready', 'zr-cursor-active', 'zr-cursor-hover', 'zr-cursor-pressed'); }, { passive: true });
+
+    document.addEventListener('pointerup', function () {
+        halo.classList.remove('is-pressed');
+        if (currentKind === 'grabbing') applyKind('grab');
+    }, { passive: true });
+
+    document.addEventListener('pointerleave', function () {
+        // The OS pointer stays hidden for the life of the page; only the glyph fades out while
+        // the pointer is outside the document, and it snaps back on the next move.
+        body.classList.remove('zr-cursor-ready');
+        halo.classList.remove('is-pressed');
+    }, { passive: true });
+
+    // Layout changes can turn a card into a scroller or disable a button, so the next hover
+    // resolves fresh instead of trusting a stale answer.
+    window.addEventListener('scroll', function () { kindCache = new WeakMap(); }, { passive: true, capture: true });
+    document.addEventListener('transitionend', function () { kindCache = new WeakMap(); }, { passive: true });
 })();

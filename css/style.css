@@ -97,6 +97,14 @@
     --radius-xl:        32px;
 }
 
+/* Shared dark liquid-glass baseline. Individual pages may add stronger colour,
+   but surfaces remain translucent so the ambient red light stays visible. */
+html body:not(.legal-page) {
+    background-color: #030205;
+}
+.hero-stat-link { color: inherit; text-decoration: none; display: block; }
+.hero-stat-link:focus-visible { outline: 2px solid var(--bordeaux-light); outline-offset: 4px; }
+
 /* Custom Scrollbar for all browsers */
 ::-webkit-scrollbar {
     width: 8px;
@@ -326,17 +334,17 @@ img { max-width: 100%; display: block; }
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
     pointer-events: none;
-    will-change: transform, opacity;
-    /* Smooth, unhurried hide/reveal: a long ease-out on the way out and a
-       slightly quicker one coming back so returning feels responsive. */
+    /* The bar slides up to the top edge and drops its side gutters while the page
+       sits at the top; scrolling brings the floating capsule back. */
     transition:
-        transform 0.62s cubic-bezier(0.22, 0.61, 0.36, 1),
-        opacity 0.5s cubic-bezier(0.22, 0.61, 0.36, 1);
+        top 0.68s cubic-bezier(0.16, 1, 0.3, 1),
+        padding 0.68s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-.navbar.nav-hidden {
-    transform: translateY(-150%) !important;
-    opacity: 0;
+.navbar.nav-island-open {
+    top: 0;
+    padding-left: 0;
+    padding-right: 0;
 }
 
 .studio-sidebar.sidebar-hidden {
@@ -355,15 +363,224 @@ img { max-width: 100%; display: block; }
     padding: 3px 14px 3px 18px;
     gap: 16px;
     pointer-events: auto;
+    position: relative;
 
-    /* iOS 26 Floating Liquid Glass Capsule Island */
-    background: rgba(12, 10, 16, 0.78) !important;
-    backdrop-filter: blur(32px) saturate(210%) !important;
-    -webkit-backdrop-filter: blur(32px) saturate(210%) !important;
-    border: 1px solid rgba(255, 255, 255, 0.12) !important;
-    border-radius: 999px !important;
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.18) !important;
-    transition: background-color 0.3s ease, border-color 0.3s ease, box-shadow 0.3s ease;
+    /* Paint (fill, radius, edge, shadow, blur) lives in the floating-island block below:
+       it is driven by custom properties so both shapes can morph into each other. */
+    transition:
+        width 0.62s cubic-bezier(0.16, 1, 0.3, 1),
+        max-width 0.62s cubic-bezier(0.16, 1, 0.3, 1),
+        margin 0.62s cubic-bezier(0.16, 1, 0.3, 1),
+        padding 0.62s cubic-bezier(0.16, 1, 0.3, 1),
+        border-radius 0.62s cubic-bezier(0.16, 1, 0.3, 1),
+        background-color 0.45s ease,
+        border-color 0.45s ease,
+        box-shadow 0.55s ease;
+}
+
+/* ── Floating island ─────────────────────────────────────────────────────────
+   The capsule and the flush bar are the same element in two shapes: while the page sits
+   at the very top it stretches to the screen edges, squares its corners and turns almost
+   transparent so the page's own background shows through; scrolling folds it back into
+   the glass pill. Radius, width, padding, top offset and fill all animate on one curve,
+   which is what makes it read as a single morph instead of two separate looks. */
+.navbar .container > * {
+    /* Flex items honour z-index without a position change, so the mobile menu panel keeps
+       its own fixed positioning. */
+    z-index: 1;
+}
+
+/* glass.css pins the capsule paint with `!important` on a heavier selector than this sheet,
+   so the morphing surface is bound to the custom properties in the section below. */
+.navbar .container {
+    --zr-morph: cubic-bezier(0.16, 1, 0.3, 1);
+    --zr-nav-radius: 999px;
+    --zr-nav-fill: rgba(10, 8, 13, 0.84);
+    --zr-nav-sheen: linear-gradient(150deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.02));
+    --zr-nav-edge: rgba(255, 255, 255, 0.12);
+    --zr-nav-shadow: 0 20px 50px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+    --zr-nav-blur: blur(18px) saturate(180%);
+    --zr-nav-ink: #ffffff;
+    --zr-nav-ink-soft: rgba(255, 255, 255, 0.82);
+    --zr-nav-logo-filter: brightness(0) invert(1) drop-shadow(0 1px 3px rgba(0, 0, 0, 0.35));
+}
+
+html[data-zyrex-theme="light"] .navbar .container {
+    --zr-nav-fill: rgba(255, 255, 255, 0.92);
+    --zr-nav-sheen: linear-gradient(150deg, rgba(255, 255, 255, 0.9), rgba(240, 243, 248, 0.7));
+    --zr-nav-edge: rgba(21, 45, 90, 0.12);
+    --zr-nav-shadow: 0 16px 34px rgba(30, 40, 70, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+    --zr-nav-ink: #122a52;
+    --zr-nav-ink-soft: rgba(18, 42, 82, 0.75);
+    --zr-nav-logo-filter: none;
+}
+
+/* The glass layer pins the capsule paint with `!important` on a heavy selector, so the
+   morphing surface is declared in glass.css (the layer that owns the capsule) and only the
+   state values live here. */
+
+/* A single sheet of light that sweeps in from the right edge as the bar opens. */
+.navbar .container::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    background: linear-gradient(90deg, rgba(255, 255, 255, 0), rgba(255, 255, 255, 0.10) 46%, rgba(255, 255, 255, 0.03));
+    transform: scaleX(0);
+    transform-origin: right center;
+    opacity: 0;
+    transition:
+        transform 0.62s var(--zr-morph),
+        opacity 0.4s ease;
+}
+
+.navbar.nav-island-open .container::after {
+    transform: scaleX(1);
+    opacity: 1;
+}
+
+.navbar.nav-island-open .container {
+    /* Almost clear, so the page's own gradient is what the bar shows. */
+    --zr-nav-radius: 0px;
+    --zr-nav-fill: rgba(10, 8, 13, 0.30);
+    --zr-nav-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0) 72%);
+    --zr-nav-edge: transparent;
+    --zr-nav-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.08);
+    --zr-nav-blur: blur(12px) saturate(150%);
+    width: 100%;
+    max-width: none;
+    margin-left: 0;
+    margin-right: 0;
+    padding: 16px max(32px, calc((100vw - 1360px) / 2));
+}
+
+html[data-zyrex-theme="light"] .navbar.nav-island-open .container {
+    --zr-nav-fill: rgba(255, 255, 255, 0.55);
+    --zr-nav-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.55), rgba(255, 255, 255, 0.05) 72%);
+    --zr-nav-shadow: inset 0 -1px 0 rgba(15, 23, 42, 0.10);
+}
+
+/* The hairline of light belongs to the capsule; the open bar carries its bottom edge. */
+.navbar.nav-island-open .container::before {
+    opacity: 0;
+}
+
+/* On the open bar the chrome is drawn in one flat ink so it stays readable over whatever
+   the page background does underneath. */
+.navbar.nav-island-open .nav-links a {
+    color: var(--zr-nav-ink-soft) !important;
+    border-color: transparent;
+    background: transparent;
+}
+
+.navbar.nav-island-open .nav-links a:hover {
+    color: var(--zr-nav-ink) !important;
+    background: color-mix(in srgb, var(--zr-nav-ink) 12%, transparent) !important;
+    border-color: color-mix(in srgb, var(--zr-nav-ink) 20%, transparent) !important;
+}
+
+.navbar.nav-island-open .nav-links a.active {
+    color: var(--zr-nav-ink) !important;
+    background: color-mix(in srgb, var(--zr-nav-ink) 18%, transparent) !important;
+    border-color: color-mix(in srgb, var(--zr-nav-ink) 26%, transparent) !important;
+}
+
+.navbar.nav-island-open .hamburger {
+    color: var(--zr-nav-ink) !important;
+    background: color-mix(in srgb, var(--zr-nav-ink) 12%, transparent) !important;
+    border: 1px solid color-mix(in srgb, var(--zr-nav-ink) 22%, transparent) !important;
+    box-shadow: inset 0 1px 0 color-mix(in srgb, var(--zr-nav-ink) 20%, transparent) !important;
+}
+
+.navbar.nav-island-open .hamburger:hover {
+    background: color-mix(in srgb, var(--zr-nav-ink) 20%, transparent) !important;
+}
+
+.navbar.nav-island-open .hamburger span {
+    background: var(--zr-nav-ink) !important;
+}
+
+/* The wordmark turns single-tone on the open bar instead of keeping the theme gradient. */
+html body:not(.legal-page) .navbar.nav-island-open .logo-text,
+html body:not(.legal-page) .navbar.nav-island-open .logo-text span,
+html body.legal-page .navbar.nav-island-open .logo-text,
+html body.legal-page .navbar.nav-island-open .logo-text span {
+    background: none !important;
+    -webkit-background-clip: border-box !important;
+    background-clip: border-box !important;
+    -webkit-text-fill-color: var(--zr-nav-ink) !important;
+    color: var(--zr-nav-ink) !important;
+}
+
+html body:not(.legal-page) .navbar.nav-island-open .logo-img,
+html body.legal-page .navbar.nav-island-open .logo-img {
+    filter: var(--zr-nav-logo-filter) !important;
+}
+
+.navbar .logo {
+    transition: transform 0.62s var(--zr-morph);
+}
+
+.navbar.nav-island-open .logo {
+    transform: translateX(6px);
+}
+
+.navbar.nav-island-open .logo:hover {
+    transform: translateX(6px) scale(1.03);
+}
+
+.navbar .nav-actions {
+    transition: transform 0.62s var(--zr-morph);
+}
+
+.navbar.nav-island-open .nav-actions {
+    transform: translateX(-4px);
+}
+
+/* On a dark palette the account pill flips to solid white so it still separates from the
+   clear bar; the bright theme keeps its own dark pill. */
+html[data-zyrex-theme]:not([data-zyrex-theme="light"]) body .navbar.nav-island-open .auth-login-btn {
+    background: #ffffff !important;
+    border-color: rgba(255, 255, 255, 0.7) !important;
+    color: #7d1229 !important;
+    box-shadow:
+        inset 0 1px 0 #ffffff,
+        inset 0 -1px 0 rgba(0, 0, 0, 0.10),
+        0 14px 28px -14px rgba(0, 0, 0, 0.6) !important;
+}
+
+html[data-zyrex-theme]:not([data-zyrex-theme="light"]) body .navbar.nav-island-open .auth-login-btn:hover {
+    background: #fff2f5 !important;
+    color: #64101f !important;
+    transform: translateY(-1px);
+}
+
+@media (max-width: 768px) {
+    .navbar.nav-island-open .container {
+        /* Phones keep the same edge-to-edge bar, just with tighter gutters. */
+        width: 100%;
+        margin-left: 0;
+        margin-right: 0;
+        padding: 12px 16px;
+    }
+    .navbar.nav-island-open .logo { transform: translateX(2px); }
+    .navbar.nav-island-open .nav-actions { transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .navbar .container,
+    .navbar .container::after,
+    .navbar .logo,
+    .navbar .nav-actions {
+        transition: none !important;
+    }
+    .navbar.nav-island-open .logo,
+    .navbar.nav-island-open .logo:hover,
+    .navbar.nav-island-open .nav-actions {
+        transform: none !important;
+    }
 }
 
 .logo {
@@ -440,6 +657,7 @@ img { max-width: 100%; display: block; }
 .navbar .nav-links a[href="/plugins"]::before { content:"\f1b3"; }
 .navbar .nav-links a[href="/requests"]::before { content:"\f01c"; }
 .navbar .nav-links a[href="/access"]::before { content:"\f3ed"; }
+.navbar .nav-links a[href="/audios"]::before,
 .navbar .nav-links a[href="/audio"]::before { content:"\f001"; }
 .navbar .nav-links a[href="/scenepacks"]::before { content:"\f008"; }
 .navbar .nav-links a[href="/#contact"]::before { content:"\f0e0"; }
@@ -7256,12 +7474,8 @@ html[data-zyrex-theme="light"] .field select {
 html { scroll-behavior: smooth; }
 body { --zr-motion-ease: cubic-bezier(.2,.8,.2,1); }
 @media (hover:hover) and (pointer:fine) {
-  .zr-cursor-halo, .zr-cursor-core { position:fixed; left:0; top:0; z-index:2147483000; pointer-events:none; opacity:0; transform:translate3d(-100px,-100px,0); will-change:transform; transition:opacity .2s ease, width .24s var(--zr-motion-ease), height .24s var(--zr-motion-ease), border-color .24s ease, background-color .24s ease; }
-  body.zr-cursor-ready .zr-cursor-halo, body.zr-cursor-ready .zr-cursor-core { opacity:1; }
-  .zr-cursor-halo { width:34px;height:34px;margin:-17px 0 0 -17px;border:1px solid color-mix(in srgb,var(--zr-accent,#ff2b52) 70%,transparent);border-radius:50%;background:color-mix(in srgb,var(--zr-accent,#ff2b52) 7%,transparent);backdrop-filter:blur(4px); }
-  .zr-cursor-core { width:5px;height:5px;margin:-2.5px 0 0 -2.5px;border-radius:50%;background:var(--zr-accent-soft,#ff6b8b);box-shadow:0 0 12px color-mix(in srgb,var(--zr-accent,#ff2b52) 55%,transparent); }
-  body.zr-cursor-hover .zr-cursor-halo { width:46px;height:46px;margin:-23px 0 0 -23px;border-color:var(--zr-accent-soft,#ff6b8b);background:color-mix(in srgb,var(--zr-accent,#ff2b52) 13%,transparent); }
-  body.zr-cursor-pressed .zr-cursor-halo { width:26px;height:26px;margin:-13px 0 0 -13px; }
+  .zr-cursor { position:fixed; left:0; top:0; width:32px; height:32px; z-index:2147483000; pointer-events:none; opacity:0; overflow:visible; margin:0; padding:0; border:0; background:none; transform:translate3d(-120px,-120px,0); contain:layout style paint; will-change:transform; transition:opacity .16s ease; }
+  body.zr-cursor-ready .zr-cursor { opacity:1; }
 }
 @media (prefers-reduced-motion:no-preference) {
   :is(.resource-card,.feed-post,.pf-feed-entry,.staff-card,.req-card,.access-card,.comment-card,.glass-card,.theme-card,.settings-card,.more-leak-card,.staff-role-card) { transition:transform .38s var(--zr-motion-ease),border-color .32s ease,background-color .32s ease,box-shadow .38s var(--zr-motion-ease); }
@@ -7297,25 +7511,30 @@ html[data-zyrex-theme="light"] .zr-profile-preview-copy small,html[data-zyrex-th
 @media(max-width:600px) { .zr-profile-preview { display:none!important; } }
 @media(prefers-reduced-motion:reduce) { .zr-profile-preview,.zr-profile-preview.is-ready { transition:none;transform:none; } .zr-profile-preview-spinner { animation:none; } }
 @media (hover:hover) and (pointer:fine) {
-  /* Hide the OS pointer only after the custom SVG cursor is actually active.
-     If reduced-motion is enabled or script startup fails, keep the native pointer. */
+  /* The OS pointer is hidden only once the custom cursor is actually running, so a failed
+     script or reduced-motion preference always leaves a native pointer on screen. */
   body.zr-cursor-active,body.zr-cursor-active * { cursor:none!important; }
-  body :is(input,textarea,[contenteditable="true"]) { cursor:text!important; }
-  .zr-cursor-halo,.zr-cursor-core { display:none!important; }
-  .zr-cursor-halo { display:block!important;position:fixed;left:0;top:0;width:22px;height:29px;margin:0;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none;z-index:2147483000;pointer-events:none;opacity:0;overflow:visible;will-change:transform;filter:drop-shadow(1px 2px 2px rgba(0,0,0,.35));transition:opacity .18s ease,filter .2s ease; }
-  body.zr-cursor-ready .zr-cursor-halo { opacity:1; }
-  .zr-cursor-shape { position:absolute;inset:0;width:100%;height:100%;overflow:visible;stroke:color-mix(in srgb,var(--zr-cursor-accent,#ff3158) 56%,#17171b);stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round;paint-order:stroke fill;filter:drop-shadow(0 0 1px rgba(255,255,255,.9));transition:opacity .12s ease,filter .2s ease; }
-  .zr-cursor-arrow { fill:url(#zrCursorArrowGlass); }
-  .zr-cursor-hand { display:none;width:25px;height:29px; }
-  .zr-cursor-hand path { fill:url(#zrCursorHandGlass); }
-  body.zr-cursor-hover .zr-cursor-arrow { display:none; }
-  body.zr-cursor-hover .zr-cursor-hand { display:block; }
-  body.zr-cursor-hover .zr-cursor-halo { width:22px;height:29px;margin:0;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none; }
-  body.zr-cursor-hover .zr-cursor-shape { stroke:color-mix(in srgb,var(--zr-cursor-accent,#ff3158) 76%,#17171b); }
-  body.zr-cursor-pressed .zr-cursor-halo { width:22px;height:29px;margin:0;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none; }
-  body.zr-cursor-pressed .zr-cursor-halo { filter:drop-shadow(0 1px 1px rgba(0,0,0,.26)); }
+  .zr-cursor-defs { position:absolute;width:0;height:0;overflow:hidden; }
+  /* The glyph is the glass: it is inked from the live theme accent (light at the top, accent
+     through the body, deep at the tail) with a pale rim and a soft accent bloom, so the cursor
+     itself changes colour with the palette instead of carrying a separate disc around. */
+  .zr-cursor svg {
+    display:block; width:100%; height:100%; overflow:visible;
+    fill:url(#zr-cur-fill);
+    stroke:rgba(255,255,255,.66);
+    stroke-width:1.5; stroke-linecap:round; stroke-linejoin:round; paint-order:stroke fill;
+    filter:drop-shadow(0 1px 1.5px rgba(0,0,0,.5)) drop-shadow(0 0 6px color-mix(in srgb,var(--zr-cursor-accent,#ff3158) 60%,transparent));
+  }
+  .zr-cur-fill-a { stop-color:color-mix(in srgb,var(--zr-cursor-accent,#ff3158) 42%,#ffffff); }
+  .zr-cur-fill-b { stop-color:var(--zr-cursor-accent,#ff3158); }
+  .zr-cur-fill-c { stop-color:color-mix(in srgb,var(--zr-cursor-accent,#ff3158) 70%,#0d0d12); }
+  /* Outline-only glyphs read better without a filled centre. */
+  .zr-cursor:is([data-kind="crosshair"],[data-kind="move"],[data-kind="help"],[data-kind="wait"],[data-kind="progress"],[data-kind="not-allowed"],[data-kind="zoom-in"],[data-kind="zoom-out"]) svg { fill:none;stroke:var(--zr-cursor-accent,#ff3158);stroke-width:2.4; }
+  .zr-cursor[data-kind="not-allowed"] svg { stroke-width:2.8; }
+  /* The pressed state only scales the glyph, never the tracked position. */
+  .zr-cursor.is-pressed svg { transform:scale(.86); transform-origin:50% 40%; transition:transform .1s ease; }
 }
-@media(prefers-reduced-motion:reduce) { .zr-cursor-halo { display:none!important; } }
+@media(prefers-reduced-motion:reduce) { .zr-cursor { display:none!important; } }
 
 /* Fresh application workspace: quiet typography, larger rhythm, clear controls. */
 .staff-page { --staff-radius:28px; }
@@ -7371,7 +7590,7 @@ html[data-zyrex-theme="light"] .staff-role-card { color:var(--staff-ink); }
   .staff-card,.staff-role-card,.staff-gate { transition:transform .5s cubic-bezier(.2,.8,.2,1),border-color .35s ease,box-shadow .4s ease; }
   .staff-role-card:hover { transform:translateY(-3px) scale(1.006); }
 }
-@media (prefers-reduced-motion:reduce) { html { scroll-behavior:auto; } .zr-cursor-halo,.zr-cursor-core { display:none!important; } }
+@media (prefers-reduced-motion:reduce) { html { scroll-behavior:auto; } .zr-cursor,.zr-cursor-defs { display:none!important; } }
 
 @media (prefers-reduced-motion:no-preference) {
   @keyframes zrGlassSheetIn { from { opacity:0; transform:translate3d(0,18px,0) scale(.975); filter:blur(5px); } to { opacity:1; transform:none; filter:blur(0); } }

@@ -6481,7 +6481,7 @@ function scrapeProductRows(payload, depth = 0) {
 
 const SCRAPE_PRODUCT_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
 
-async function scrapeProductWithScrapin(url, env) {
+async function scrapeProductWithProvider(url, env) {
   const validated = normalizeScrapeUrl(url);
   if (!validated) return { success: false, error: "Unsupported or invalid scraper URL" };
   const cacheKey = env?.STORAGE
@@ -6499,7 +6499,7 @@ async function scrapeProductWithScrapin(url, env) {
     : validated.provider === "amazon" ? "/amazon/product"
     : "/scrape/json";
   const payload = await scrapinRequest(env, path, { url: validated.url }, { timeoutMs: 15000 });
-  if (!payload) return { success: false, error: "Scrapin product lookup failed" };
+  if (!payload) return { success: false, error: "Zyrex API product lookup failed" };
   const shaped = scrapeProductShape(payload, validated.url, validated.provider);
   if (cacheKey && shaped.success) {
     await r2PutJSON(env, cacheKey, { cached_at: Date.now(), payload: shaped }).catch(() => false);
@@ -6649,7 +6649,7 @@ async function listPayhipStoreProducts(storeUrl, env = null) {
   })).filter(item => item.url);
 }
 
-async function scanCreatorLinksWithScrapin(rawUrl, env) {
+async function scanCreatorLinksWithProvider(rawUrl, env) {
   let target = String(rawUrl || "").trim();
   if (!target) return { success: false, error: "URL or username is required" };
   if (!/^https?:\/\//i.test(target)) {
@@ -6672,7 +6672,7 @@ async function scanCreatorLinksWithScrapin(rawUrl, env) {
   if (!profileTarget && !direct && !allowedAggregator) return { success: false, error: "Unsupported creator or store URL", source: "scrapin" };
   if (profileTarget) {
     creator = await scrapinSocialProfile(env, target).catch(() => null);
-    if (!creator) return { success: false, error: "Scrapin could not resolve this creator profile", source: "scrapin" };
+    if (!creator) return { success: false, error: "Zyrex API could not resolve this creator profile", source: "zyrex-api" };
     content = { bio: creator.bio || "", links: creator.links || [] };
   }
   const rawStrings = [JSON.stringify(content || {}), ...(creator ? [creator.bio, ...(creator.links || [])] : [])].filter(Boolean).join(" ");
@@ -6710,12 +6710,12 @@ async function scanCreatorLinksWithScrapin(rawUrl, env) {
   };
   if (!matchedStore) return result;
   if (matchedStore.match === "payhip" && /\/b\//i.test(new URL(matchedStore.url).pathname)) {
-    const product = await scrapeProductWithScrapin(matchedStore.url, env);
+      const product = await scrapeProductWithProvider(matchedStore.url, env);
     if (product.success) result.products = [{ ...product, url: product.url || matchedStore.url }];
   } else if (matchedStore.match === "payhip") {
     result.products = await listPayhipStoreProducts(matchedStore.url, env);
   } else if (matchedStore.match === "patreon" || matchedStore.match === "boosty") {
-    const product = await scrapeProductWithScrapin(matchedStore.url, env);
+      const product = await scrapeProductWithProvider(matchedStore.url, env);
     if (product.success) result.products = [{ ...product, url: product.url || matchedStore.url }];
     if (!result.products.length) {
       // Patreon and Boosty keep their catalogue behind their own API, but their pages still
@@ -7147,9 +7147,9 @@ function parsePayhipProductsAndCollections(payload) {
   return { products, collections };
 }
 
-async function scrapePayhipStoreProducts(storeUrl, maxPages = 25, env = null) { const result = await scanCreatorLinksWithScrapin(storeUrl, env); return result.success ? result.products || [] : []; }
+async function scrapePayhipStoreProducts(storeUrl, maxPages = 25, env = null) { const result = await scanCreatorLinksWithProvider(storeUrl, env); return result.success ? result.products || [] : []; }
 
-async function scanCreatorLinks(rawUrl, env = null) { return scanCreatorLinksWithScrapin(rawUrl, env); }
+async function scanCreatorLinks(rawUrl, env = null) { return scanCreatorLinksWithProvider(rawUrl, env); }
 
 function cleanSocialNickname(name, username) {
   if (!name) return username;
@@ -8149,7 +8149,6 @@ async function maybeSyncZyrexFollowers(env) {
 
 // Social links are resolved through Scrapin so the profile can show the platform and
 // the handle that actually exists behind the URL the member pasted.
-const SCRAPIN_API_URL = "https://scrapin.dev";
 const SOCIAL_LINK_CACHE_PREFIX = "database/social_links/";
 const SOCIAL_LINK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 // A creator scan feeds the upload wizard's product list. Remembering a good answer keeps
@@ -8432,7 +8431,7 @@ async function resolveSocialLink(env, link, { force = false } = {}) {
     icon: detected.platform.icon,
     handle: detected.handle,
   };
-  const apiKey = String(env?.SCRAPIN_API_KEY || "");
+  const apiKey = String(env?.ZYREX_API_KEY || "");
   const cacheKey = `${SOCIAL_LINK_CACHE_PREFIX}${detected.platform.key}-${detected.handle}.json`;
   let cached = null;
   try { cached = await r2GetJSON(env, cacheKey, null); } catch (_) { cached = null; }
@@ -8636,7 +8635,7 @@ function scrapinLinksFromPayload(payload) {
 async function scrapinSocialProfile(env, value, { throwOnError = false } = {}) {
   const detected = socialLinkPlatform(value);
   if (!detected) return null;
-  const apiKey = String(env?.SCRAPIN_API_KEY || "");
+  const apiKey = String(env?.ZYREX_API_KEY || "");
   const cacheKey = `${SOCIAL_LINK_CACHE_PREFIX}${detected.platform.key}-${detected.handle}.json`;
   let cached = null;
   try { cached = await r2GetJSON(env, cacheKey, null); } catch (_) { cached = null; }
@@ -8650,12 +8649,14 @@ async function scrapinSocialProfile(env, value, { throwOnError = false } = {}) {
     // Keep the pasted URL intact. YouTube channel IDs and LinkedIn profile URLs
     // cannot safely be reconstructed as @handles.
     const request_ = detected.platform.request(detected.handle, String(value || detected.platform.build(detected.handle)));
-    const target = new URL(request_.path, SCRAPIN_API_URL);
+    const target = new URL("/v1/profile", String(env?.ZYREX_API_URL || "https://zyrex-api.zyrexediting.xyz"));
     for (const [key, value_] of Object.entries(request_.params)) target.searchParams.set(key, value_);
     const response = await fetch(target.toString(), {
-      headers: { "X-API-Key": apiKey, Accept: "application/json" },
-      // Social profile endpoints are documented at https://scrapin.dev/openapi.json.
-      // Some scrape paths take longer than five seconds, so let the upstream finish.
+      method: "POST",
+      headers: { "X-Zyrex-API-Key": apiKey, "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ url: String(value || detected.platform.build(detected.handle)), path: request_.path, params: request_.params }),
+      // Profile paths can take longer than a normal metadata request, so let the
+      // authenticated Zyrex provider finish.
       signal: AbortSignal.timeout(25000),
     });
     const payload = await response.json().catch(() => null);
@@ -8708,30 +8709,27 @@ function gameProfileCacheKey(platformKey, handle) {
 }
 
 async function scrapinRequest(env, path, params, options = {}) {
-  const apiKey = String(env?.SCRAPIN_API_KEY || "");
+  const apiKey = String(env?.ZYREX_API_KEY || "");
   if (!apiKey) return null;
-  const target = new URL(path, SCRAPIN_API_URL);
-  for (const [key, value] of Object.entries(params || {})) {
-    if (value === undefined || value === null || value === "") continue;
-    target.searchParams.set(key, String(value));
-  }
+  const base = String(env?.ZYREX_API_URL || "https://zyrex-api.zyrexediting.xyz").replace(/\/+$/, "");
+  const target = new URL(`${base}/v1/scrape`);
   try {
     const response = await fetch(target.toString(), {
-      headers: { "X-API-Key": apiKey, Accept: "application/json" },
-      // A rendered page takes far longer than a profile lookup, so callers that ask for one
-      // pass their own budget instead of inheriting the five seconds a JSON call needs.
+      method: "POST",
+      headers: { "X-Zyrex-API-Key": apiKey, "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ path, params }),
       signal: AbortSignal.timeout(Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 5000),
     });
     if (!response.ok) {
       const detail = await response.text().catch(() => "");
-      console.warn("scrapin_request_failed", path, response.status, target.toString(), String(detail).replace(/\s+/g, " ").slice(0, 200));
+      console.warn("zyrex_api_request_failed", path, response.status, String(detail).replace(/\s+/g, " ").slice(0, 200));
       return null;
     }
     // The html endpoint answers with a document, not JSON.
     if (options.rawText) return await response.text().catch(() => null);
     return await response.json().catch(() => null);
   } catch (error) {
-    console.warn("scrapin_request_error", path, error?.message || String(error));
+    console.warn("zyrex_api_request_error", path, error?.message || String(error));
     return null;
   }
 }
@@ -8775,7 +8773,7 @@ async function resolveGameProfile(env, platformKey, input, { force = false } = {
   const cached = await r2GetJSON(env, cacheKey, null).catch(() => null);
   const fresh = cached && Date.now() - Number(cached.fetched_at || 0) < GAME_PROFILE_TTL_MS;
   if (!force && cached && fresh && cached.profile) return { ...gameProfileShape(game, handle), ...cached.profile };
-  if (!String(env?.SCRAPIN_API_KEY || "")) return cached && cached.profile ? { ...gameProfileShape(game, handle), ...cached.profile } : gameProfileShape(game, handle);
+  if (!String(env?.ZYREX_API_KEY || "")) return cached && cached.profile ? { ...gameProfileShape(game, handle), ...cached.profile } : gameProfileShape(game, handle);
 
   const profile = gameProfileShape(game, handle);
   try {
@@ -17983,18 +17981,10 @@ function zyrexAudiosNormalisePayload(payload) {
 
 async function zyrexAudiosFetchCollection(env, cursor, count) {
   const endpoint = zyrexAudiosCollectionEndpoint(cursor, count);
-  if (String(env?.SCRAPIN_API_KEY || "")) {
-    const text = await scrapinRequest(env, "/scrape", { url: endpoint }, { timeoutMs: 20000, rawText: true }).catch(() => null);
-    if (text) {
-      try {
-        const parsed = JSON.parse(text);
-        // An empty first page is what TikTok answers a blocked datacentre IP
-        // with, so it must not be cached as "this collection is empty".
-        if (Array.isArray(parsed?.itemList) && (parsed.itemList.length || String(cursor) !== "0")) {
-          return { payload: zyrexAudiosNormalisePayload(parsed), source: "scrapin" };
-        }
-      } catch (_) { /* an HTML interstitial means the bypass failed; fall through */ }
-    }
+  const apiPayload = await zyrexApiAudioRequest(env, endpoint, cursor, count).catch(() => null);
+  if (apiPayload) {
+    const normalized = zyrexAudiosNormalisePayload(apiPayload.payload || apiPayload);
+    if (normalized.items.length || String(cursor) !== "0") return { payload: normalized, source: "zyrex-api" };
   }
   try {
     const response = await fetch(endpoint, { headers: zyrexAudiosTikTokHeaders(), signal: AbortSignal.timeout(12000) });
@@ -18008,6 +17998,19 @@ async function zyrexAudiosFetchCollection(env, cursor, count) {
     console.warn("audios_collection_fetch_failed", error?.name || error?.message || String(error));
   }
   return null;
+}
+
+async function zyrexApiAudioRequest(env, url, cursor, count) {
+  const apiKey = String(env?.ZYREX_API_KEY || "");
+  if (!apiKey) return null;
+  const base = String(env?.ZYREX_API_URL || "https://zyrex-api.zyrexediting.xyz").replace(/\/+$/, "");
+  const response = await fetch(`${base}/v1/audio/collection`, {
+    method: "POST",
+    headers: { "X-Zyrex-API-Key": apiKey, "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ url, cursor: String(cursor), count }),
+    signal: AbortSignal.timeout(20000),
+  });
+  return response.ok ? response.json().catch(() => null) : null;
 }
 
 async function zyrexAudiosCollection(env, cursor, count, force) {
@@ -18579,7 +18582,7 @@ export default {
         }
       }
 
-      const workerRes = await scanCreatorLinksWithScrapin(scanUrl, env);
+      const workerRes = await scanCreatorLinksWithProvider(scanUrl, env);
 
       if (scanCacheKey && workerRes && (workerRes.found || (workerRes.products && workerRes.products.length > 0))) {
         await r2PutJSON(env, scanCacheKey, { cached_at: Date.now(), payload: workerRes });
@@ -18602,7 +18605,7 @@ export default {
           title: creator.name || creator.handle, name: creator.name || creator.handle, avatar: creator.avatar || "",
           bio: creator.bio || "", bioLinks: creator.links || [], found: false, source: "scrapin" });
       }
-      const result = await scrapeProductWithScrapin(payUrl, env);
+      const result = await scrapeProductWithProvider(payUrl, env);
       return json(result, result.success ? 200 : 502);
     }
 
@@ -18639,22 +18642,24 @@ export default {
       const requestedFormat = String(url.searchParams.get("format") || "video").toLowerCase();
       const format = ["video", "audio", "watermark"].includes(requestedFormat) ? requestedFormat : "video";
       const asDownload = url.searchParams.get("download") === "1";
-      const apiKey = String(env?.SCRAPIN_API_KEY || "");
+      const apiKey = String(env?.ZYREX_API_KEY || "");
       if (!apiKey) {
         return json({ success: false, error: "Downloads are not configured yet. Try again later." }, 503, { "Cache-Control": "no-store" });
       }
-      const target = new URL("/tiktok/video/download", SCRAPIN_API_URL);
+      const target = new URL("/v1/audio/resolve", String(env?.ZYREX_API_URL || "https://zyrex-api.zyrexediting.xyz"));
       target.searchParams.set("url", videoUrl);
       target.searchParams.set("format", format);
       target.searchParams.set("fix_speed", "true");
       const range = request.headers.get("Range");
       const upstream = await fetch(target.toString(), {
+        method: "POST",
         headers: {
-          "X-API-Key": apiKey,
+          "X-Zyrex-API-Key": apiKey,
           Accept: "video/mp4,audio/*,*/*",
           "User-Agent": "ZyrexAudios/1.0",
           ...(range ? { Range: range } : {}),
         },
+        body: JSON.stringify({ url: videoUrl, format }),
         signal: AbortSignal.timeout(240000),
       }).catch((error) => {
         console.warn("audios_download_error", error?.message || String(error));
@@ -18767,7 +18772,7 @@ export default {
       if (!scrapinCreator) return json({ success: false, source: "scrapin", reason: "unsupported_profile_url", error: "This social profile URL is not supported." }, 400, { "Cache-Control": "no-store" });
       return json({
         success: true,
-        source: "scrapin",
+    source: "zyrex-api",
         platform: scrapinCreator.platform || "",
         nickname: scrapinCreator.name || scrapinCreator.handle || "",
         username: scrapinCreator.handle || "",
@@ -20605,7 +20610,7 @@ export default {
         // R2 first — no VPS dependency
         try {
           const teamData = await dbGetTeam(env);
-          if (teamData && Array.isArray(teamData.founders) && teamData.founders.length > 0) {
+          if (teamData && Array.isArray(teamData.founders) && teamData.founders.length > 0 && !getSiteLogBotToken(env)) {
             return json(teamData);
           }
         } catch(e) {}
@@ -21449,7 +21454,7 @@ export default {
         if (!validatedScrapeUrl || (expectedProvider && validatedScrapeUrl.provider !== expectedProvider)) {
           return json({ success: false, error: "Invalid URL for scraper endpoint" }, 400);
         }
-        const parsed = await scrapeProductWithScrapin(validatedScrapeUrl.url, env);
+        const parsed = await scrapeProductWithProvider(validatedScrapeUrl.url, env);
         if (parsed.success && parsed.image && !parsed.image.includes("thumbnail.zyrexediting.xyz")) {
           const hash = await hashImageUrl(parsed.image);
           const ext = (parsed.image.split('.').pop()?.split('?')[0] || 'jpg').toLowerCase();
@@ -26282,7 +26287,7 @@ export default {
         if (!isAdminRequest(request, env, hasMasterKey)) return json({ success: false, error: "Unauthorized" }, 403);
         const platformKey = String(url.searchParams.get("platform") || "tiktok").toLowerCase();
         const username = String(url.searchParams.get("username") || "").replace(/^@+/, "").slice(0, 60);
-        const apiKey = String(env?.SCRAPIN_API_KEY || "");
+        const apiKey = String(env?.ZYREX_API_KEY || "");
         if (!apiKey) return json({ success: false, reason: "missing_key" }, 200, { "Cache-Control": "no-store" });
         // Games answer with their own request shape, so the probe covers them too.
         const game = gamePlatform(platformKey);
@@ -26300,13 +26305,15 @@ export default {
         }
         const results = [];
         for (const request_ of calls) {
-          const target = new URL(request_.path, SCRAPIN_API_URL);
+      const target = new URL("/v1/profile", String(env?.ZYREX_API_URL || "https://zyrex-api.zyrexediting.xyz"));
           for (const [key, value] of Object.entries(request_.params)) target.searchParams.set(key, value);
           let status = 0;
           let payload = null;
           try {
             const response = await fetch(target.toString(), {
-              headers: { "X-API-Key": apiKey, Accept: "application/json" },
+            method: "POST",
+            headers: { "X-Zyrex-API-Key": apiKey, "Content-Type": "application/json", Accept: "application/json" },
+            body: JSON.stringify({ url: targetUrl, path: request_.path, params: request_.params }),
               signal: AbortSignal.timeout(8000),
             });
             status = response.status;
@@ -28085,7 +28092,7 @@ export default {
             avatar: resolved.avatar || "",
             kind: "game",
             verified: true,
-            scrapin: Boolean(env?.SCRAPIN_API_KEY),
+            zyrex_api: Boolean(env?.ZYREX_API_KEY),
           }, 200, { "Cache-Control": "no-store, private" });
         }
         const platform = SOCIAL_LINK_PLATFORMS.find(entry => entry.key === platformKey);
@@ -28110,7 +28117,7 @@ export default {
           avatar: resolved.avatar || "",
           followers: resolved.followers || "",
           verified: resolved.verified === true,
-          scrapin: Boolean(env?.SCRAPIN_API_KEY),
+            zyrex_api: Boolean(env?.ZYREX_API_KEY),
         }, 200, { "Cache-Control": "no-store, private" });
       }
 
