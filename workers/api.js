@@ -18674,7 +18674,11 @@ export default {
       if (!apiKey) {
         return json({ success: false, error: "Downloads are not configured yet. Try again later." }, 503, { "Cache-Control": "no-store" });
       }
-      const target = new URL("/v1/audio/resolve", String(env?.ZYREX_API_URL || "https://storage.zyrexediting.xyz/api/zyrex-api"));
+      // Keep the configured API base path. A leading slash here discarded
+      // /api/zyrex-api and sent downloads to the storage root, which surfaced
+      // as the generic 502 shown by the site.
+      const apiBase = String(env?.ZYREX_API_URL || "https://storage.zyrexediting.xyz/api/zyrex-api").replace(/\/+$/, "");
+      const target = new URL(`${apiBase}/v1/audio/resolve`);
       target.searchParams.set("url", videoUrl);
       target.searchParams.set("format", format);
       target.searchParams.set("fix_speed", "true");
