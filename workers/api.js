@@ -18796,44 +18796,29 @@ export default {
 
     if ((path === "/api/hlx/resolve" || path === "/api/hlx/resolve/") && request.method === "GET") {
       const targetSocialUrl = url.searchParams.get("url") || "";
-      let scrapinCreator;
-      try {
-        scrapinCreator = await scrapinSocialProfile(env, targetSocialUrl, { throwOnError: true });
-      } catch (error) {
-        const upstreamStatus = Number(error?.scrapinStatus) || 0;
-        const status = upstreamStatus === 404 ? 404
-          : upstreamStatus === 422 ? 400
-            : upstreamStatus === 429 ? 503
-              : error?.name === "TimeoutError" ? 504
-                : upstreamStatus >= 500 || upstreamStatus === 401 || upstreamStatus === 403 || !upstreamStatus ? 502
-                  : 502;
-        const reason = upstreamStatus === 404 ? "profile_not_found"
-          : upstreamStatus === 422 ? "invalid_profile"
-            : upstreamStatus === 429 ? "upstream_rate_limited"
-              : error?.name === "TimeoutError" ? "upstream_timeout"
-                : upstreamStatus === 401 || upstreamStatus === 403 ? "upstream_auth"
-                  : "upstream_error";
-        const message = reason === "profile_not_found" ? "This creator profile was not found by Scrapin."
-          : reason === "invalid_profile" ? "Scrapin could not process this profile URL."
-            : reason === "upstream_rate_limited" ? "Scrapin is rate limiting profile lookups. Try again shortly."
-              : reason === "upstream_timeout" ? "Scrapin took too long to resolve this creator. Try again."
-                : "Scrapin could not resolve this creator right now.";
-        console.warn("scrapin_creator_lookup_failed", reason, upstreamStatus || "network");
-        return json({ success: false, source: "scrapin", reason, error: message, upstream_status: upstreamStatus || undefined }, status, { "Cache-Control": "no-store" });
+      const detected = socialLinkPlatform(targetSocialUrl);
+      if (!detected || !detected.handle) return json({ success: false, source: "zyrex-api", reason: "unsupported_profile_url", error: "This social profile URL is not supported." }, 400, { "Cache-Control": "no-store" });
+      const request_ = detected.platform.request(detected.handle, targetSocialUrl);
+      const payload = await zyrexProfileRequest(env, targetSocialUrl, request_.path, request_.params, { timeoutMs: 90000 });
+      if (!payload || payload.success === false) {
+        const detail = String(payload?.error || payload?.detail || "Zyrex API could not resolve this creator.").slice(0, 240);
+        return json({ success: false, source: "zyrex-api", reason: "zyrex_profile_error", error: detail }, 502, { "Cache-Control": "no-store" });
       }
-      if (!scrapinCreator) return json({ success: false, source: "scrapin", reason: "unsupported_profile_url", error: "This social profile URL is not supported." }, 400, { "Cache-Control": "no-store" });
+      const profile = extractScrapinProfile(payload);
+      const name = String(payload.name || payload.nickname || profile.name || profile.handle || detected.handle).trim();
+      const handle = String(payload.username || payload.handle || profile.handle || detected.handle).replace(/^@+/, "").trim();
       return json({
         success: true,
-    source: "zyrex-api",
-        platform: scrapinCreator.platform || "",
-        nickname: scrapinCreator.name || scrapinCreator.handle || "",
-        username: scrapinCreator.handle || "",
-    account_id: scrapinCreator.account_id || "",
-        avatar: scrapinCreator.avatar || "",
-        cdn_avatar: scrapinCreator.avatar || "",
-        bioLink: (scrapinCreator.links || [])[0] || null,
-        bio: scrapinCreator.bio || "",
-        links: scrapinCreator.links || [],
+        source: "zyrex-api",
+        platform: detected.platform.key,
+        nickname: name,
+        username: handle,
+        account_id: String(payload.account_id || profile.account_id || ""),
+        avatar: String(payload.avatar || profile.avatar || ""),
+        cdn_avatar: String(payload.avatar || profile.avatar || ""),
+        bioLink: payload.bioLink || (payload.links || [])[0] || null,
+        bio: String(payload.bio || payload.description || ""),
+        links: Array.isArray(payload.links) ? payload.links : [],
       });
 
     }
