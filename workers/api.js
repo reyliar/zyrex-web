@@ -8649,7 +8649,7 @@ async function scrapinSocialProfile(env, value, { throwOnError = false } = {}) {
     // Keep the pasted URL intact. YouTube channel IDs and LinkedIn profile URLs
     // cannot safely be reconstructed as @handles.
     const request_ = detected.platform.request(detected.handle, String(value || detected.platform.build(detected.handle)));
-    const target = new URL("/v1/profile", String(env?.ZYREX_API_URL || "https://zyrex-api.zyrexediting.xyz"));
+    const target = new URL("/v1/profile", String(env?.ZYREX_API_URL || "https://storage.zyrexediting.xyz/api/zyrex-api"));
     for (const [key, value_] of Object.entries(request_.params)) target.searchParams.set(key, value_);
     const response = await fetch(target.toString(), {
       method: "POST",
@@ -8711,7 +8711,7 @@ function gameProfileCacheKey(platformKey, handle) {
 async function scrapinRequest(env, path, params, options = {}) {
   const apiKey = String(env?.ZYREX_API_KEY || "");
   if (!apiKey) return null;
-  const base = String(env?.ZYREX_API_URL || "https://zyrex-api.zyrexediting.xyz").replace(/\/+$/, "");
+  const base = String(env?.ZYREX_API_URL || "https://storage.zyrexediting.xyz/api/zyrex-api").replace(/\/+$/, "");
   const target = new URL(`${base}/v1/scrape`);
   try {
     const response = await fetch(target.toString(), {
@@ -18003,7 +18003,7 @@ async function zyrexAudiosFetchCollection(env, cursor, count) {
 async function zyrexApiAudioRequest(env, url, cursor, count) {
   const apiKey = String(env?.ZYREX_API_KEY || "");
   if (!apiKey) return null;
-  const base = String(env?.ZYREX_API_URL || "https://zyrex-api.zyrexediting.xyz").replace(/\/+$/, "");
+  const base = String(env?.ZYREX_API_URL || "https://storage.zyrexediting.xyz/api/zyrex-api").replace(/\/+$/, "");
   const response = await fetch(`${base}/v1/audio/collection`, {
     method: "POST",
     headers: { "X-Zyrex-API-Key": apiKey, "Content-Type": "application/json", Accept: "application/json" },
@@ -18673,7 +18673,7 @@ export default {
       if (!apiKey) {
         return json({ success: false, error: "Downloads are not configured yet. Try again later." }, 503, { "Cache-Control": "no-store" });
       }
-      const target = new URL("/v1/audio/resolve", String(env?.ZYREX_API_URL || "https://zyrex-api.zyrexediting.xyz"));
+      const target = new URL("/v1/audio/resolve", String(env?.ZYREX_API_URL || "https://storage.zyrexediting.xyz/api/zyrex-api"));
       target.searchParams.set("url", videoUrl);
       target.searchParams.set("format", format);
       target.searchParams.set("fix_speed", "true");
@@ -23154,7 +23154,7 @@ export default {
         const endpoint = String(body.endpoint || "").replace(/^\/+/, "");
         const allowed = new Set(["v1/scrape", "v1/profile", "v1/product", "v1/audio/collection", "v1/audio/resolve", "v1/search"]);
         if (!allowed.has(endpoint)) return json({ success: false, error: "That Zyrex API endpoint is not available in the playground." }, 400, { "Cache-Control": "no-store" });
-        const base = String(env.ZYREX_API_URL || "https://zyrex-api.zyrexediting.xyz").replace(/\/+$/, "");
+        const base = String(env.ZYREX_API_URL || "https://storage.zyrexediting.xyz/api/zyrex-api").replace(/\/+$/, "");
         const upstream = await fetch(`${base}/${endpoint}`, {
           method: "POST",
           headers: { "Accept": "application/json", "Content-Type": "application/json", "X-Zyrex-API-Key": env.ZYREX_API_KEY },
@@ -26367,7 +26367,7 @@ export default {
         }
         const results = [];
         for (const request_ of calls) {
-      const target = new URL("/v1/profile", String(env?.ZYREX_API_URL || "https://zyrex-api.zyrexediting.xyz"));
+      const target = new URL("/v1/profile", String(env?.ZYREX_API_URL || "https://storage.zyrexediting.xyz/api/zyrex-api"));
           for (const [key, value] of Object.entries(request_.params)) target.searchParams.set(key, value);
           let status = 0;
           let payload = null;
