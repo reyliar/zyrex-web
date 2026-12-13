@@ -23130,6 +23130,41 @@ export default {
         }, 200, { "Cache-Control": "no-store" });
       }
 
+      // Founder-only Zyrex API playground. The VPS API key never reaches the
+      // browser; this route proxies a small allow-list of safe, read-oriented
+      // API operations after checking the signed Discord founder session.
+      if (path === "/api/zyrex-playground/access" && request.method === "GET") {
+        const session = parseSession(request.headers.get("Cookie"), request);
+        if (!isAdminSession(session)) {
+          return json({ success: false, error: session ? "Founder access required." : "Sign in with Discord." }, 403, { "Cache-Control": "no-store" });
+        }
+        return json({ success: true, username: session.displayName || session.username || "Founder" }, 200, { "Cache-Control": "no-store" });
+      }
+
+      if (path === "/api/zyrex-playground" && request.method === "POST") {
+        const session = parseSession(request.headers.get("Cookie"), request);
+        if (!isAdminSession(session)) {
+          return json({ success: false, error: "Founder access required." }, 403, { "Cache-Control": "no-store" });
+        }
+        if (!env.ZYREX_API_KEY) {
+          return json({ success: false, error: "The Zyrex API key is not configured on the site worker." }, 503, { "Cache-Control": "no-store" });
+        }
+        let body = {};
+        try { body = await request.json(); } catch (_) {}
+        const endpoint = String(body.endpoint || "").replace(/^\/+/, "");
+        const allowed = new Set(["v1/scrape", "v1/profile", "v1/product", "v1/audio/collection", "v1/audio/resolve", "v1/search"]);
+        if (!allowed.has(endpoint)) return json({ success: false, error: "That Zyrex API endpoint is not available in the playground." }, 400, { "Cache-Control": "no-store" });
+        const base = String(env.ZYREX_API_URL || "https://zyrex-api.zyrexediting.xyz").replace(/\/+$/, "");
+        const upstream = await fetch(`${base}/${endpoint}`, {
+          method: "POST",
+          headers: { "Accept": "application/json", "Content-Type": "application/json", "X-Zyrex-API-Key": env.ZYREX_API_KEY },
+          body: JSON.stringify(body.payload && typeof body.payload === "object" ? body.payload : {}),
+          signal: AbortSignal.timeout(45000),
+        }).catch(error => ({ ok: false, status: 502, json: async () => ({ success: false, error: error?.name === "TimeoutError" ? "Zyrex API timed out." : "Could not reach Zyrex API." }) }));
+        const result = await upstream.json().catch(() => ({ success: false, error: "Zyrex API returned invalid JSON." }));
+        return json({ success: upstream.ok, status: upstream.status, endpoint, result }, upstream.ok ? 200 : (upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502), { "Cache-Control": "no-store" });
+      }
+
       // Founder panel: every leak in one list, including the ones hidden or deleted by an
       // override, plus the storage view and the bulk actions behind it.
       if (path === "/api/admin/leaks" && request.method === "GET") {
