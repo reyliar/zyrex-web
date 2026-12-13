@@ -8653,7 +8653,7 @@ async function scrapinSocialProfile(env, value, { throwOnError = false } = {}) {
     for (const [key, value_] of Object.entries(request_.params)) target.searchParams.set(key, value_);
     const response = await fetch(target.toString(), {
       method: "POST",
-      headers: { "X-Zyrex-API-Key": apiKey, "Content-Type": "application/json", Accept: "application/json" },
+      headers: { "X-Zyrex-API-Key": apiKey, "Content-Type": "application/json", Accept: "application/json", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" },
       body: JSON.stringify({ url: String(value || detected.platform.build(detected.handle)), path: request_.path, params: request_.params }),
       // Profile paths can take longer than a normal metadata request, so let the
       // authenticated Zyrex provider finish.
@@ -18683,7 +18683,9 @@ export default {
         headers: {
           "X-Zyrex-API-Key": apiKey,
           Accept: "video/mp4,audio/*,*/*",
-          "User-Agent": "ZyrexAudios/1.0",
+          // The storage tunnel's edge rejects synthetic client fingerprints
+          // with Cloudflare 1010. Keep the provider request browser-shaped.
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
           ...(range ? { Range: range } : {}),
         },
         body: JSON.stringify({ url: videoUrl, format }),
@@ -23157,7 +23159,7 @@ export default {
         const base = String(env.ZYREX_API_URL || "https://storage.zyrexediting.xyz/api/zyrex-api").replace(/\/+$/, "");
         const upstream = await fetch(`${base}/${endpoint}`, {
           method: "POST",
-          headers: { "Accept": "application/json", "Content-Type": "application/json", "X-Zyrex-API-Key": env.ZYREX_API_KEY },
+          headers: { "Accept": "application/json", "Content-Type": "application/json", "X-Zyrex-API-Key": env.ZYREX_API_KEY, "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" },
           body: JSON.stringify(body.payload && typeof body.payload === "object" ? body.payload : {}),
           signal: AbortSignal.timeout(45000),
         }).catch(error => ({ ok: false, status: 502, json: async () => ({ success: false, error: error?.name === "TimeoutError" ? "Zyrex API timed out." : "Could not reach Zyrex API." }) }));
