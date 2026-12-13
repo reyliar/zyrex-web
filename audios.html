@@ -4,36 +4,56 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Audios are being prepared | Zyrex</title>
-    <meta name="description" content="The Zyrex audio library is being rebuilt and will be back shortly.">
+    <title>Zyrex&trade; Audios | Zyrex</title>
+    <meta name="description" content="The Zyrex audio library: hand-picked edit audios you can preview in a click and download without a watermark.">
     <meta name="theme-color" content="#0f0f11">
     <meta property="og:type" content="website">
     <meta property="og:site_name" content="Zyrex">
-    <meta property="og:url" content="https://zyrexediting.xyz/audio">
-    <meta property="og:title" content="Audios are being prepared | Zyrex">
-    <meta property="og:description" content="The Zyrex audio library is being rebuilt and will be back shortly.">
+    <meta property="og:url" content="https://zyrexediting.xyz/audios">
+    <meta property="og:title" content="Zyrex&trade; Audios | Zyrex">
+    <meta property="og:description" content="Hand-picked edit audios with instant previews and watermark-free downloads.">
     <meta property="og:image" content="https://zyrexediting.xyz/assets/og-image.png">
     <meta name="twitter:card" content="summary_large_image">
     <meta name="twitter:image" content="https://zyrexediting.xyz/assets/og-image.png">
     <link rel="icon" type="image/png" href="/assets/content.png">
-    <link rel="stylesheet" href="css/style.css?v=92">
+    <link rel="stylesheet" href="css/style.css?v=115">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
     <link rel="stylesheet" href="https://api.fontshare.com/v2/css?f[]=satoshi@400,500,600,700,800,900&amp;display=swap">
     <link rel="stylesheet" href="/css/page-loader.css?v=1">
-    <link rel="stylesheet" href="/css/glass.css?v=67">
+    <link rel="stylesheet" href="/css/glass.css?v=115">
+    <link rel="stylesheet" href="/css/helix.css?v=5">
     <link rel="stylesheet" href="/css/atmosphere.css?v=8">
     <link rel="stylesheet" href="/css/i18n.css?v=3">
-    <link rel="stylesheet" href="/css/coming-soon.css?v=1">
+    <link rel="stylesheet" href="/css/audios.css?v=11">
     <script src="/js/i18n.js?v=20" defer></script>
 </head>
 
-<body class="coming-soon-page">
+<body class="audios-page">
     <div class="zr-sweep" aria-hidden="true"></div>
     <div class="lq-veil" aria-hidden="true"></div>
 
+    <div id="audios-loader" class="resources-loader-overlay">
+        <div class="resources-loader-content">
+            <div class="loader-logo-container">
+                <img src="assets/content.png" alt="Zyrex" class="loader-logo-img">
+                <div class="loader-pulse-ring"></div>
+            </div>
+        </div>
+    </div>
+    <script>
+        // Never hold the page hostage to a slow catalogue request.
+        setTimeout(function () {
+            var loader = document.getElementById('audios-loader');
+            if (loader && !loader.classList.contains('fade-out')) {
+                loader.classList.add('fade-out');
+                setTimeout(function () { if (loader && loader.parentNode) loader.parentNode.removeChild(loader); }, 600);
+            }
+        }, 1800);
+    </script>
+
     <nav class="navbar">
         <div class="container">
-            <a href="/" class="logo"><img src="/assets/content.png" alt="ZYREX" class="logo-img"><span
+            <a href="/" class="logo"><img src="assets/content.png" alt="ZYREX" class="logo-img"><span
                     class="logo-text">yrex</span></a>
             <ul class="nav-links" id="navLinks">
                 <li><a href="/">Home</a></li>
@@ -41,8 +61,7 @@
                 <li><a href="/feed">Feed</a></li>
                 <li><a href="/plugins">Plugins</a></li>
                 <li><a href="/requests">Requests</a></li>
-                <li><a href="/audio" class="active">Audios</a></li>
-                <li><a href="/scenepacks">Scenepacks</a></li>
+                <li><a href="/audios" class="active">Audios</a></li>
             </ul>
             <div class="nav-actions">
                 <div id="authBtn"></div>
@@ -51,24 +70,132 @@
         </div>
     </nav>
 
-    <main class="cs-main" role="main">
-        <section class="cs-card">
-            <div class="cs-icon" aria-hidden="true"><i class="fas fa-headphones"></i></div>
-            <span class="cs-badge"><i class="fas fa-hourglass-half" aria-hidden="true"></i> <span>IN PREPARATION</span></span>
-            <h1>Audios are being prepared.</h1>
-            <p class="cs-lead">We are rebuilding the audio library so it opens with clean previews, instant search and direct downloads. It will be available again shortly.</p>
-            <ul class="cs-points">
-                <li><i class="fas fa-list-check" aria-hidden="true"></i><span>Curated audio library</span></li>
-                <li><i class="fas fa-play" aria-hidden="true"></i><span>Instant previews</span></li>
-                <li><i class="fas fa-download" aria-hidden="true"></i><span>Direct downloads</span></li>
+    <main class="au-main" role="main">
+        <div class="au-aura" aria-hidden="true">
+            <span class="au-aura-blob au-aura-blob--one"></span>
+            <span class="au-aura-blob au-aura-blob--two"></span>
+        </div>
+
+        <section class="au-hero">
+            <img src="/assets/content.png" alt="Zyrex" class="au-logo" width="56" height="56">
+            <h1>Zyrex<sup>&trade;</sup> Audios</h1>
+            <ul class="au-hero-tags">
+                <li><i class="fas fa-circle-play" aria-hidden="true"></i> <span>Instant preview</span></li>
+                <li><i class="fas fa-download" aria-hidden="true"></i> <span>No watermark</span></li>
+                <li><i class="fas fa-music" aria-hidden="true"></i> <span>Curated edit audios</span></li>
             </ul>
-            <div class="cs-actions">
-                <a class="cs-btn cs-btn-primary" href="/leaks"><i class="fas fa-fire" aria-hidden="true"></i> <span>Browse leaks</span></a>
-                <a class="cs-btn cs-btn-ghost" href="https://discord.gg/4J3tars4QS" target="_blank" rel="noopener"><i class="fab fa-discord" aria-hidden="true"></i> <span>Join Discord</span></a>
-            </div>
-            <p class="cs-note">Need something in the meantime? Ask in our Discord &mdash; the community shares files there every day.</p>
         </section>
+
+        <div class="au-stats" id="audiosStats">
+            <div class="au-stat"><span class="au-stat-num" id="audiosStatCount">0</span><span class="au-stat-label">Audios</span></div>
+            <div class="au-stat"><span class="au-stat-num" id="audiosStatCreators">0</span><span class="au-stat-label">Creators</span></div>
+            <div class="au-stat"><span class="au-stat-num" id="audiosStatViews">0</span><span class="au-stat-label">Views</span></div>
+        </div>
+
+        <div class="au-toolbar">
+            <label class="au-search" for="audiosSearch">
+                <i class="fas fa-search" aria-hidden="true"></i>
+                <input type="search" id="audiosSearch" placeholder="Search audios, creators or #hashtags" autocomplete="off" spellcheck="false">
+                <button type="button" class="au-search-clear" id="audiosSearchClear" aria-label="Clear search" hidden><i class="fas fa-xmark" aria-hidden="true"></i></button>
+            </label>
+            <div class="au-sort" id="audiosSort" role="group" aria-label="Sort audios">
+                <button type="button" class="active" data-sort="recent"><i class="fas fa-clock" aria-hidden="true"></i> <span>Recent</span></button>
+                <button type="button" data-sort="popular"><i class="fas fa-fire" aria-hidden="true"></i> <span>Popular</span></button>
+                <button type="button" data-sort="az"><i class="fas fa-arrow-down-a-z" aria-hidden="true"></i> <span>Name</span></button>
+            </div>
+            <button type="button" class="au-refresh" id="audiosRefresh" aria-label="Refresh audios" title="Refresh audios">
+                <i class="fas fa-rotate" aria-hidden="true"></i>
+            </button>
+        </div>
+
+        <div class="au-meta">
+            <span class="au-meta-count" id="audiosShown">Showing 0 audios</span>
+            <span class="au-meta-status" id="audiosStatus" role="status" aria-live="polite">Loading the library&hellip;</span>
+        </div>
+
+        <div class="au-grid" id="audiosGrid" aria-busy="true"></div>
+
+        <div class="au-empty" id="audiosEmpty" hidden>
+            <div class="au-empty-icon"><i class="fas fa-music" aria-hidden="true"></i></div>
+            <h2>No audios match that search</h2>
+            <p>Try a different track name, creator handle or hashtag.</p>
+            <button type="button" class="au-btn au-btn-ghost" id="audiosResetSearch"><i class="fas fa-rotate-left" aria-hidden="true"></i> <span>Reset filters</span></button>
+        </div>
+
+        <nav class="au-pager" id="audiosPager" aria-label="Audios pages" hidden></nav>
     </main>
+
+    <div class="au-modal" id="audiosModal" role="dialog" aria-modal="true" aria-labelledby="auModalTitle" hidden>
+        <div class="au-modal-veil" aria-hidden="true"></div>
+        <div class="au-modal-shell">
+            <header class="au-modal-head">
+                <span class="au-modal-avatar-ring" aria-hidden="true"></span>
+                <img id="auModalAvatar" class="au-modal-avatar" src="/assets/default-avatar.png" alt="" width="44" height="44">
+                <div class="au-modal-author-text">
+                    <strong id="auModalNick">Zyrex</strong>
+                    <span id="auModalMusic"></span>
+                </div>
+                <span class="au-modal-chip"><i class="fas fa-music" aria-hidden="true"></i> <span>Zyrex audio</span></span>
+                <button type="button" class="au-icon-btn" id="auModalClose" aria-label="Close">
+                    <i class="fas fa-xmark" aria-hidden="true"></i>
+                </button>
+            </header>
+
+            <div class="au-modal-body">
+                <section class="au-player" aria-label="Audio player">
+                    <div class="au-player-frame" id="auPlayerFrame">
+                        <div class="au-player-placeholder" id="auPlayerPlaceholder">
+                            <i class="fas fa-circle-notch fa-spin" aria-hidden="true"></i>
+                            <span>Loading player&hellip;</span>
+                        </div>
+                    </div>
+                    <p class="au-player-hint" id="auPlayerHint">Press play to stream this audio.</p>
+                </section>
+
+                <section class="au-modal-info">
+                    <h2 id="auModalTitle">Audio</h2>
+                    <p id="auModalDesc" class="au-modal-desc"></p>
+
+                    <dl class="au-modal-stats">
+                        <div><dt>Views</dt><dd id="auStatViews">0</dd></div>
+                        <div><dt>Likes</dt><dd id="auStatLikes">0</dd></div>
+                        <div><dt>Comments</dt><dd id="auStatComments">0</dd></div>
+                        <div><dt>Saves</dt><dd id="auStatSaves">0</dd></div>
+                    </dl>
+
+                    <div class="au-downloads" id="auDownloads" role="group" aria-label="Download options">
+                        <button type="button" class="au-dl" id="auDownloadVideo" data-au-format="video">
+                            <span class="au-dl-icon"><i class="fas fa-film" aria-hidden="true"></i></span>
+                            <span class="au-dl-text">
+                                <strong>Download without watermark</strong>
+                                <span>MP4 video &middot; no watermark</span>
+                            </span>
+                            <span class="au-dl-bar" aria-hidden="true"><span></span></span>
+                            <span class="au-dl-go"><i class="fas fa-download" aria-hidden="true"></i></span>
+                        </button>
+                        <button type="button" class="au-dl" id="auDownloadAudio" data-au-format="audio">
+                            <span class="au-dl-icon"><i class="fas fa-headphones" aria-hidden="true"></i></span>
+                            <span class="au-dl-text">
+                                <strong>Audio only</strong>
+                                <span>MP3 sound &middot; smallest file</span>
+                            </span>
+                            <span class="au-dl-bar" aria-hidden="true"><span></span></span>
+                            <span class="au-dl-go"><i class="fas fa-download" aria-hidden="true"></i></span>
+                        </button>
+                    </div>
+
+                    <div class="au-modal-links">
+                        <a class="au-link-btn" id="auTikTokLink" href="#" target="_blank" rel="noopener">
+                            <i class="fab fa-tiktok" aria-hidden="true"></i> <span>Open on TikTok</span>
+                        </a>
+                        <button type="button" class="au-link-btn" id="auCopyLink">
+                            <i class="fas fa-link" aria-hidden="true"></i> <span>Copy link</span>
+                        </button>
+                    </div>
+                </section>
+            </div>
+        </div>
+    </div>
 
     <footer class="footer">
         <div class="container">
@@ -91,8 +218,7 @@
                         <li><a href="/feed">Feed</a></li>
                         <li><a href="/plugins">Plugins</a></li>
                         <li><a href="/requests">Requests</a></li>
-                        <li><a href="/audio">Audios</a></li>
-                        <li><a href="/scenepacks">Scenepacks</a></li>
+                        <li><a href="/audios">Audios</a></li>
                     </ul>
                 </div>
                 <div class="footer-links">
@@ -117,8 +243,10 @@
         </div>
     </footer>
 
+    <script src="/js/chunks/chunk-store.js?v=2"></script>
     <script src="js/auth.js?v=19"></script>
-    <script src="js/script.js?v=92"></script>
+    <script src="js/script.js?v=115"></script>
+    <script src="js/audios.js?v=12"></script>
     <script src="/js/page-motion.js?v=7"></script>
 </body>
 
